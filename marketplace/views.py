@@ -90,9 +90,10 @@ def filter_products(params):
     """Filter katalog dari query string; dipakai halaman web dan API Flutter (api.py) supaya hasilnya sama."""
     products = Product.objects.available().select_related('seller')
     q = params.get('q', '').strip()
-    categories = params.getlist('kategori')
-    conditions = params.getlist('kondisi')
-    sizes = params.getlist('ukuran')
+    # nilai kosong (mis. ?kategori= dari aplikasi) berarti "semua", bukan "kategori kosong"
+    categories = [c for c in params.getlist('kategori') if c]
+    conditions = [c for c in params.getlist('kondisi') if c]
+    sizes = [s for s in params.getlist('ukuran') if s]
     city = params.get('lokasi', '')
     seller = params.get('penjual', '')
     price_min = _int_or_none(params.get('min'))

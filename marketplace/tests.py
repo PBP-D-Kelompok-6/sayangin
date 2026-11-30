@@ -449,6 +449,11 @@ class MarketplaceApiTest(TestCase):
         self.assertEqual(self.client.get(reverse('marketplace:api_product', args=[self.p1.pk])).json()['in_cart'], False)
         self.assertEqual(self.client.get(reverse('marketplace:api_product', args=[self.draft.pk])).status_code, 404)
 
+    def test_catalog_empty_filter_means_all(self):
+        # aplikasi Flutter mengirim ?q=&kategori= untuk "Semua"
+        data = self.client.get(reverse('marketplace:api_catalog'), {'q': '', 'kategori': ''}).json()
+        self.assertEqual(data['count'], 2)
+
     def test_cart_needs_login(self):
         self.assertEqual(self.client.get(reverse('marketplace:api_cart')).status_code, 403)
 
