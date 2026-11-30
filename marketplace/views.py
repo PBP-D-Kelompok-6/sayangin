@@ -610,18 +610,10 @@ def checkout_address(request):
     })
 
 
-@login_required
-def checkout_shipping(request):
-    groups = _cart_groups(request.user)
-    address = _resolve_active_checkout_address(request)
-    if not groups:
-        return redirect('marketplace:cart')
-    if not address or not all(address.get(f) for f in ADDRESS_FIELDS):
-        return redirect('marketplace:checkout_address')
-
-    # Ongkir per penjual via RajaOngkir (memanfaatkan kode pos / destination ID profil bila tersedia).
-    details = {}
-    weights = {}
+def _shipping_details(groups, address):
+    """Ongkir per penjual via RajaOngkir (memanfaatkan kode pos / destination ID profil bila tersedia).
+    Dipakai checkout web dan API Flutter."""
+    details, weights = {}, {}
     for s, items in groups:
         weight_grams = sum(i.product.weight_grams for i in items)
         weights[str(s.pk)] = weight_grams
@@ -635,7 +627,49 @@ def checkout_shipping(request):
             origin_postal_code=origin_postal,
             origin_id=origin_id,
         )
+    return details, weights
 
+
+def _create_orders(user, groups, address, couriers, cost, payment):
+    """Satu pesanan per penjual, barang ditandai terjual, keranjang dikosongkan. Dipakai web dan API Flutter."""
+    with transaction.atomic():
+        orders = []
+        for seller, items in groups:
+            courier = couriers[str(seller.pk)]
+            order = Order(
+                buyer=user,
+                seller=seller,
+                courier=courier,
+                shipping_cost=cost[str(seller.pk)],
+                payment_method=payment,
+                recipient=address['recipient'],
+                phone=address['phone'],
+                address_label=address.get('label_display') or address.get('label') or '',
+                address=address['address'],
+                city=address['city'],
+                postal_code=address.get('postal_code', ''),
+            )
+            order.set_status('dibayar')
+            order.save()
+            OrderItem.objects.bulk_create([
+                OrderItem(order=order, product=i.product, name=i.product.name,
+                          price=i.product.price, image=i.product.image) for i in items])
+            Product.objects.filter(pk__in=[i.product_id for i in items]).update(is_sold=True)
+            orders.append(order)
+        CartItem.objects.filter(user=user).delete()
+    return orders
+
+
+@login_required
+def checkout_shipping(request):
+    groups = _cart_groups(request.user)
+    address = _resolve_active_checkout_address(request)
+    if not groups:
+        return redirect('marketplace:cart')
+    if not address or not all(address.get(f) for f in ADDRESS_FIELDS):
+        return redirect('marketplace:checkout_address')
+
+    details, weights = _shipping_details(groups, address)
     costs = {k: d['costs'] for k, d in details.items()}
     courier_labels = {k: d['labels'] for k, d in details.items()}
     chosen = request.session.get('checkout_couriers', {})
@@ -692,31 +726,7 @@ def checkout_payment(request):
         if payment not in dict(Order.PAYMENT_CHOICES):
             error = 'Pilih metode pembayaran.'
         else:
-            with transaction.atomic():
-                orders = []
-                for seller, items in groups:
-                    courier = couriers[str(seller.pk)]
-                    order = Order(
-                        buyer=request.user,
-                        seller=seller,
-                        courier=courier,
-                        shipping_cost=cost[str(seller.pk)],
-                        payment_method=payment,
-                        recipient=address['recipient'],
-                        phone=address['phone'],
-                        address_label=address.get('label_display') or address.get('label') or '',
-                        address=address['address'],
-                        city=address['city'],
-                        postal_code=address.get('postal_code', ''),
-                    )
-                    order.set_status('dibayar')
-                    order.save()
-                    OrderItem.objects.bulk_create([
-                        OrderItem(order=order, product=i.product, name=i.product.name,
-                                  price=i.product.price, image=i.product.image) for i in items])
-                    Product.objects.filter(pk__in=[i.product_id for i in items]).update(is_sold=True)
-                    orders.append(order)
-                CartItem.objects.filter(user=request.user).delete()
+            orders = _create_orders(request.user, groups, address, couriers, cost, payment)
             _clear_checkout_shipping_session(request)
             messages.success(request, 'Pembayaran diterima. Terima kasih sudah memilih preloved!')
             if len(orders) == 1:

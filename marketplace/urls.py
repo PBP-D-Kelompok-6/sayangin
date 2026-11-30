@@ -29,6 +29,7 @@ urlpatterns = [
     path('api/katalog/<int:pk>/', api.product_api, name='api_product'),
     path('api/keranjang/', api.cart_api, name='api_cart'),
     path('api/keranjang/<int:pk>/', api.cart_item_api, name='api_cart_item'),
+    path('api/checkout/', api.checkout_api, name='api_checkout'),
     path('api/pesanan/', api.orders_api, name='api_orders'),
     path('api/pesanan/<int:pk>/', api.order_api, name='api_order'),
 ]

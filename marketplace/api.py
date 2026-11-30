@@ -10,7 +10,9 @@ from rest_framework.response import Response
 from main.permissions import IsPersonal  # keranjang & pesanan hanya untuk akun personal (lembaga tidak jual-beli)
 from marketplace.models import CartItem, Order, Product
 from marketplace.templatetags.rupiah import rupiah
-from marketplace.views import _cart_groups, _subtotal, filter_products
+from main.models import UserAddress
+from marketplace.views import (ADDRESS_FIELDS, _address_to_checkout_dict, _cart_groups, _create_orders,
+                               _shipping_details, _subtotal, _user_saved_addresses, filter_products)
 
 
 class CsrfExemptSessionAuthentication(SessionAuthentication):
@@ -154,6 +156,79 @@ def cart_api(request):
 def cart_item_api(request, pk):
     CartItem.objects.filter(user=request.user, product_id=pk).delete()
     return Response(_cart_response(request))
+
+
+# ---------- Checkout (wajib login, akun personal) ----------
+# Web memakai 3 langkah dengan session; aplikasi cukup 1 layar: GET untuk pilihan, POST untuk membayar.
+# Ongkir dan pembuatan pesanan memakai fungsi yang sama dengan web (views._shipping_details, _create_orders).
+
+def _checkout_address(request, profile, addresses):
+    """Alamat terpilih: address_id dari profil, atau alamat baru (disimpan ke profil seperti di web)."""
+    data = request.data if request.method == 'POST' else request.GET
+    addr_id = str(data.get('address_id', '')).strip()
+    if addr_id:
+        addr = next((a for a in addresses if str(a.pk) == addr_id), None)
+        return _address_to_checkout_dict(addr, request.user, profile) if addr else None
+    if request.method == 'POST' and data.get('address'):
+        fields = {f: str(data.get(f, '')).strip() for f in (*ADDRESS_FIELDS, 'postal_code')}
+        if not all(fields[f] for f in ADDRESS_FIELDS):
+            return None
+        addr = UserAddress.objects.create(
+            user=request.user, recipient_name=fields['recipient'], phone_number=fields['phone'],
+            address=fields['address'], city=fields['city'], postal_code=fields['postal_code'], is_primary=not addresses)
+        return _address_to_checkout_dict(addr, request.user, profile)
+    if data.get('city'):
+        # alamat baru yang belum disimpan: cukup kota & kode pos supaya ongkir yang tampil = ongkir saat bayar
+        return {'address_id': None, 'city': str(data['city']).strip(), 'postal_code': str(data.get('postal_code', '')).strip()}
+    primary =next((a for a in addresses if a.is_primary), addresses[0] if addresses else None)
+    return _address_to_checkout_dict(primary, request.user, profile) if primary else None
+
+
+# GET  /marketplace/api/checkout/?address_id=  -> alamat, kurir+ongkir per penjual, metode bayar
+# POST /marketplace/api/checkout/ {address_id | recipient,phone,address,city,postal_code,
+#                                  courier_<id penjual>, payment} -> buat pesanan
+@api_view(['GET', 'POST'])
+@authentication_classes([CsrfExemptSessionAuthentication])
+@permission_classes([IsPersonal])
+def checkout_api(request):
+    groups = _cart_groups(request.user)
+    if not groups:
+        return Response({'detail': 'Keranjangmu kosong.'}, status=status.HTTP_400_BAD_REQUEST)
+    profile, addresses = _user_saved_addresses(request.user)
+    address = _checkout_address(request, profile, addresses)
+    if request.method == 'POST' and not (address and all(address.get(f) for f in ADDRESS_FIELDS)):
+        return Response({'detail': 'Lengkapi alamat pengiriman: nama, nomor HP, alamat, dan kota.'},
+                        status=status.HTTP_400_BAD_REQUEST)
+    details, _ = _shipping_details(groups, address) if address else ({}, {})
+    costs = {str(s.pk): details.get(str(s.pk), {}).get('costs', Order.COURIER_COST) for s, _ in groups}
+
+    if request.method == 'POST':
+        couriers = {str(s.pk): request.data.get(f'courier_{s.pk}') for s, _ in groups}
+        if any(c not in Order.COURIER_COST for c in couriers.values()):
+            return Response({'detail': 'Pilih kurir untuk setiap penjual dulu.'}, status=status.HTTP_400_BAD_REQUEST)
+        payment = request.data.get('payment')
+        if payment not in dict(Order.PAYMENT_CHOICES):
+            return Response({'detail': 'Pilih metode pembayaran.'}, status=status.HTTP_400_BAD_REQUEST)
+        cost = {k: costs[k][v] for k, v in couriers.items()}
+        orders = _create_orders(request.user, groups, address, couriers, cost, payment)
+        return Response({'orders': [o.pk for o in orders]}, status=status.HTTP_201_CREATED)
+
+    context = {'request': request}
+    labels = dict(Order.COURIER_CHOICES)
+    return Response({
+        'address': address,
+        'addresses': [_address_to_checkout_dict(a, request.user, profile) | {'is_primary': a.is_primary}
+                      for a in addresses],
+        'groups': [{
+            'seller_id': s.pk,
+            'seller': s.username,
+            'items': ProductSerializer([i.product for i in items], many=True, context=context).data,
+            'couriers': [{'value': k, 'label': details.get(str(s.pk), {}).get('labels', {}).get(k, labels[k]),
+                          'cost': costs[str(s.pk)][k]} for k in labels],
+        } for s, items in groups],
+        'payments': [{'value': v, 'label': l} for v, l in Order.PAYMENT_CHOICES],
+        'subtotal': _subtotal(groups),
+    })
 
 
 # ---------- Pesanan (wajib login, akun personal) ----------

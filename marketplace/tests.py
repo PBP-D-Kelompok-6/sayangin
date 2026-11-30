@@ -494,6 +494,36 @@ class MarketplaceApiTest(TestCase):
         self.client.login(username='lain', password='x')
         self.assertEqual(self.client.get(reverse('marketplace:api_order', args=[order.pk])).status_code, 404)
 
+    def test_checkout_options_then_pay(self):
+        self.client.login(username='ira', password='x')
+        self.assertEqual(self.client.get(reverse('marketplace:api_checkout')).status_code, 400)  # keranjang kosong
+        CartItem.objects.create(user=self.buyer, product=self.p1)
+        data = self.client.get(reverse('marketplace:api_checkout')).json()
+        self.assertEqual(data['groups'][0]['seller'], 'nadia')
+        self.assertEqual([c['value'] for c in data['groups'][0]['couriers']], ['reguler', 'kilat'])
+        self.assertEqual(data['subtotal'], 185000)
+        # ongkir untuk alamat baru dihitung dari kota yang diketik, sama seperti saat bayar
+        with patch('marketplace.views.ongkir_detail', return_value={
+                'costs': {'reguler': 18000, 'kilat': 35000}, 'labels': {}, 'source': 'rajaongkir'}):
+            data = self.client.get(reverse('marketplace:api_checkout'), {'city': 'Depok'}).json()
+        self.assertEqual(data['groups'][0]['couriers'][0]['cost'], 18000)
+        self.assertIsNone(data['address']['address_id'])
+
+        url, seller = reverse('marketplace:api_checkout'), self.seller.pk
+        address = {'recipient': 'Ira', 'phone': '0812', 'address': 'Jl. Margonda 1', 'city': 'Depok'}
+        r = self.client.post(url, {**address, 'payment': 'transfer'})
+        self.assertEqual(r.status_code, 400)  # kurir belum dipilih
+        r = self.client.post(url, {**address, f'courier_{seller}': 'kilat', 'payment': 'transfer'})
+        self.assertEqual(r.status_code, 201)
+        order = Order.objects.get(pk=r.json()['orders'][0])
+        self.assertEqual((order.buyer, order.courier, order.city), (self.buyer, 'kilat', 'Depok'))
+        self.p1.refresh_from_db()
+        self.assertTrue(self.p1.is_sold)
+        self.assertFalse(CartItem.objects.filter(user=self.buyer).exists())
+        # alamat baru tersimpan ke profil, jadi checkout berikutnya bisa langsung memilihnya
+        CartItem.objects.create(user=self.buyer, product=self.p2)
+        self.assertEqual(self.client.get(url).json()['address']['city'], 'Depok')
+
 class SeedMarketplaceTest(TestCase):
     """python manage.py seed_marketplace: ~100 barang contoh, semua fotonya ada, aman dijalankan ulang."""
 
