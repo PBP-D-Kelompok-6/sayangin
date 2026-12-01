@@ -88,6 +88,24 @@ def _status_barang(user):
     return status
 
 
+def urutkan_barang(items, sort):
+    """Urutan daftar Lemari (dipakai halaman web dan API). Mengembalikan (sort, queryset)."""
+    usage_order = Case(
+        When(last_used="Lebih dari 6 bulan", then=0),
+        When(last_used="3–6 bulan lalu", then=1),
+        When(last_used="1–3 bulan lalu", then=2),
+        When(last_used="Kurang dari 1 bulan", then=3),
+        When(last_used="Belum pernah dipakai", then=4),
+        default=5,
+        output_field=IntegerField(),
+    )
+    if sort == "usage":
+        return sort, items.annotate(usage_rank=usage_order).order_by("usage_rank", "name")
+    if sort == "category":
+        return sort, items.order_by("category", "name")
+    return "listed", items.order_by("-created_at")
+
+
 @login_required(login_url="/login/")
 def _listing_values(request):
     def integer(name):
@@ -124,25 +142,7 @@ def index(request):
         wardrobe_items = wardrobe_items.filter(pk__in=[pk for pk, s in status.items() if s["jenis"] == tab])
     else:
         tab = ""
-    sort = request.GET.get("sort", "listed")
-    usage_order = Case(
-        When(last_used="Lebih dari 6 bulan", then=0),
-        When(last_used="3–6 bulan lalu", then=1),
-        When(last_used="1–3 bulan lalu", then=2),
-        When(last_used="Kurang dari 1 bulan", then=3),
-        When(last_used="Belum pernah dipakai", then=4),
-        default=5,
-        output_field=IntegerField(),
-    )
-    if sort == "usage":
-        wardrobe_items = wardrobe_items.annotate(usage_rank=usage_order).order_by(
-            "usage_rank", "name"
-        )
-    elif sort == "category":
-        wardrobe_items = wardrobe_items.order_by("category", "name")
-    else:
-        sort = "listed"
-        wardrobe_items = wardrobe_items.order_by("-created_at")
+    sort, wardrobe_items = urutkan_barang(wardrobe_items, request.GET.get("sort", "listed"))
     wardrobe_items = list(wardrobe_items)
     for item in wardrobe_items:
         item.status = status.get(item.pk)
