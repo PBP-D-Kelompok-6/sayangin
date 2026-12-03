@@ -414,7 +414,7 @@ textarea.input { height: auto; padding: 12px 14px; resize: vertical; }
   .m-progress { display: block; height: 3px; background: rgba(26,18,16,.1); margin: 0 -16px; }
   .m-progress span { display: block; height: 100%; background: linear-gradient(90deg, #3E2723, var(--accent), #C8B4AC); }
   .steps { display: none; }
-  .two-col { flex-direction: column; gap: 16px; }
+  .two-col { flex-direction: column; align-items: stretch; gap: 16px; } /* tiap kolom selebar layar, mis. panel lacak */
   .summary { position: fixed; top: auto; left: 0; right: 0; bottom: 0; z-index: 30; width: auto; border-radius: 0; flex-direction: row; align-items: center; justify-content: space-between; padding: 16px; }
   .summary > :not(.m-total):not(.btn) { display: none; }
   .summary .btn-lg { width: auto; height: 50px; }

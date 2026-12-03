@@ -1,6 +1,8 @@
 {% extends 'marketplace/base.html' %}
 {% load static rupiah %}
 {% block title %}Keranjang{% endblock %}
+{# Di HP bilah Checkout menempel di bawah; tabbar disembunyikan supaya tidak menutupinya (sama seperti detail barang) #}
+{% block body_class %}{% if groups %}has-buy-bar{% endif %}{% endblock %}
 
 {% block content %}
 <div class="catalog-head">
@@ -34,6 +36,7 @@
         <span class="summary-title">Ringkasan</span>
         <div class="row"><span>Subtotal</span><span data-subtotal>{{ subtotal|rupiah }}</span></div>
         <small>Ongkir dipilih per penjual di langkah berikutnya.</small>
+        <span class="m-total"><span class="eyebrow" style="color:#BFB2AC">Subtotal</span><b data-subtotal>{{ subtotal|rupiah }}</b></span>
         <a class="btn btn-lg btn-chrome" href="{% url 'marketplace:checkout' %}">Checkout</a>
     </aside>
 </div>
