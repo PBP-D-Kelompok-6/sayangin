@@ -1,0 +1,211 @@
+import tempfile
+from unittest.mock import patch
+
+from django.contrib.auth.models import User
+from django.core.files.storage import FileSystemStorage
+from django.core.files.uploadedfile import SimpleUploadedFile
+from django.test import override_settings
+from django.urls import reverse
+from rest_framework.test import APIClient, APITestCase
+
+from donasi.models import Penawaran
+from main.models import UserProfile
+from marketplace import views as marketplace_views
+from marketplace.models import Product
+
+from .models import SaleListing, WardrobeItem
+
+
+def make_user(username, role="PERSONAL"):
+    user = User.objects.create_user(username=username, password="password123")
+    UserProfile.objects.update_or_create(user=user, defaults={"role": role})
+    return user
+
+
+# API Lemari untuk Flutter (lemari/api.py)
+class LemariApiTest(APITestCase):
+    def setUp(self):
+        self.user = make_user("daffa")
+        # enforce_csrf_checks: API tetap jalan tanpa token CSRF (seperti dari Flutter)
+        self.client = APIClient(enforce_csrf_checks=True)
+        self.client.force_login(self.user)
+
+    def make_item(self, owner=None, **kwargs):
+        data = {"name": "Kemeja linen", "category": "atasan", "last_used": "3–6 bulan lalu"}
+        data.update(kwargs)
+        return WardrobeItem.objects.create(owner=owner or self.user, **data)
+
+    def test_tamu_dan_lembaga_ditolak(self):
+        guest = APIClient()
+        self.assertEqual(guest.get(reverse("lemari:api_barang-list")).status_code, 403)
+        self.assertEqual(guest.get(reverse("lemari:api_ringkasan")).status_code, 403)
+        guest.force_login(make_user("panti", role="LEMBAGA"))
+        self.assertEqual(guest.get(reverse("lemari:api_barang-list")).status_code, 403)
+
+    def test_daftar_hanya_milik_sendiri(self):
+        self.make_item(name="A")
+        other = self.make_item(owner=make_user("ira"), name="B")
+        data = self.client.get(reverse("lemari:api_barang-list")).json()
+        self.assertEqual([row["name"] for row in data], ["A"])
+        self.assertEqual(data[0]["category_label"], "Atasan")
+        self.assertIsNone(data[0]["status"])
+        self.assertIsNone(data[0]["photo_url"])
+        self.assertEqual(self.client.get(reverse("lemari:api_barang-detail", args=[other.pk])).status_code, 404)
+
+    def test_urutan_terakhir_dipakai(self):
+        self.make_item(name="Baru", last_used="Kurang dari 1 bulan")
+        self.make_item(name="Lama", last_used="Lebih dari 6 bulan")
+        data = self.client.get(reverse("lemari:api_barang-list"), {"sort": "usage"}).json()
+        self.assertEqual([row["name"] for row in data], ["Lama", "Baru"])
+
+    def test_tambah_ubah_hapus(self):
+        response = self.client.post(reverse("lemari:api_barang-list"),
+                                    {"name": "Sweter", "category": "atasan", "last_used": "Lupa"}, format="json")
+        self.assertEqual(response.status_code, 201)
+        item = WardrobeItem.objects.get(pk=response.json()["id"])
+        self.assertEqual(item.owner, self.user)
+
+        url = reverse("lemari:api_barang-detail", args=[item.pk])
+        response = self.client.patch(url, {"color": "Krem"}, format="json")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["color"], "Krem")
+
+        self.assertEqual(self.client.delete(url).status_code, 204)
+        self.assertFalse(WardrobeItem.objects.filter(pk=item.pk).exists())
+
+    def test_validasi(self):
+        response = self.client.post(reverse("lemari:api_barang-list"),
+                                    {"name": " ", "category": "bukan", "last_used": ""}, format="json")
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(set(response.json()), {"name", "category", "last_used"})
+
+    # foto dikirim multipart dari Flutter, lalu disajikan lewat lemari:wardrobe_photo
+    def test_tambah_dan_ganti_foto(self):
+        with tempfile.TemporaryDirectory() as media, override_settings(MEDIA_ROOT=media):
+            photo = SimpleUploadedFile("kemeja.jpg", b"fake-image", content_type="image/jpeg")
+            response = self.client.post(reverse("lemari:api_barang-list"),
+                                        {"name": "Kemeja", "category": "atasan", "last_used": "Lupa", "photo": photo},
+                                        format="multipart")
+            self.assertEqual(response.status_code, 201)
+            item_id = response.json()["id"]
+            self.assertEqual(response.json()["photo_url"], f"http://testserver/lemari/foto/{item_id}/")
+            served = self.client.get(response.json()["photo_url"])
+            self.assertEqual(served.status_code, 200)
+            served.close()  # FileResponse menahan file; di Windows harus ditutup sebelum folder dihapus
+
+            new_photo = SimpleUploadedFile("baru.png", b"fake-png", content_type="image/png")
+            response = self.client.patch(reverse("lemari:api_barang-detail", args=[item_id]),
+                                         {"photo": new_photo}, format="multipart")
+            self.assertEqual(response.status_code, 200)
+            self.assertTrue(WardrobeItem.objects.get(pk=item_id).photo.name.endswith(".png"))
+
+    def test_foto_bukan_gambar_ditolak(self):
+        bad = SimpleUploadedFile("virus.exe", b"MZ", content_type="application/octet-stream")
+        response = self.client.post(reverse("lemari:api_barang-list"),
+                                    {"name": "Kemeja", "category": "atasan", "last_used": "Lupa", "photo": bad},
+                                    format="multipart")
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("photo", response.json())
+
+    def test_toggle_pengingat_dan_ringkasan(self):
+        item = self.make_item()
+        self.assertEqual(len(self.client.get(reverse("lemari:api_ringkasan")).json()["reminders"]), 1)
+        response = self.client.post(reverse("lemari:api_barang-toggle-reminder", args=[item.pk]))
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(response.json()["reminder_enabled"])
+        data = self.client.get(reverse("lemari:api_ringkasan")).json()
+        self.assertEqual(data["total"], 1)
+        self.assertEqual(data["reminders"], [])
+        self.assertIn({"value": "atasan", "label": "Atasan"}, data["pilihan"]["kategori"])
+        self.assertIn("M", data["pilihan"]["ukuran"])
+
+
+# Jual barang dari Lemari lewat API (/lemari/api/barang/<id>/jual/), sama dengan halaman /lemari/jual/
+class LemariJualApiTest(APITestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        storage = patch.object(marketplace_views, "PHOTOS",
+                               FileSystemStorage(location=tmp.name, base_url="/marketplace/foto/"))
+        storage.start()
+        self.addCleanup(storage.stop)
+        self.user = make_user("daffa")
+        self.client = APIClient(enforce_csrf_checks=True)
+        self.client.force_login(self.user)
+        self.item = WardrobeItem.objects.create(owner=self.user, name="Kemeja linen", category="atasan", size="M",
+                                                last_used="Lebih dari 6 bulan", notes="Kancing lengkap")
+        self.url = reverse("lemari:api_barang-jual", args=[self.item.pk])
+
+    def data(self, **overrides):
+        data = {"title": "Kemeja linen putih", "category": "atasan", "size": "M", "condition": "terawat",
+                "condition_notes": "Kondisi baik", "price": "120.000", "weight": "300", "shipped_from": "Depok"}
+        data.update(overrides)
+        return data
+
+    def test_isian_awal_dari_barang(self):
+        data = self.client.get(self.url).json()
+        self.assertEqual(data["values"]["title"], "Kemeja linen")
+        self.assertEqual(data["values"]["size"], "M")
+        self.assertEqual(data["values"]["condition_notes"], "Kancing lengkap")
+        self.assertIsNone(data["listing_id"])
+        self.assertIsNone(data["blocked"])
+        self.assertIn({"value": "terawat", "label": "Bekas, terawat"}, data["pilihan"]["kondisi"])
+
+    def test_jual_tayang_di_marketplace(self):
+        response = self.client.post(self.url, self.data(), format="json")
+        self.assertEqual(response.status_code, 201)
+        product = Product.objects.get(pk=response.json()["product_id"])
+        self.assertEqual((product.seller, product.name, product.price), (self.user, "Kemeja linen putih", 120000))
+        self.assertFalse(product.is_sold)
+        self.assertEqual(response.json()["item"]["status"], {"jenis": "dijual", "label": "Dijual"})
+
+    # menjual lagi barang yang masih tayang = mengubah iklan yang sama, bukan tayang dua kali
+    def test_jual_lagi_mengubah_iklan(self):
+        first = self.client.post(self.url, self.data(), format="json").json()
+        self.assertEqual(self.client.get(self.url).json()["listing_id"], first["listing_id"])
+        response = self.client.post(self.url, self.data(price="99000"), format="json")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["product_id"], first["product_id"])
+        self.assertEqual(SaleListing.objects.filter(source_item=self.item).count(), 1)
+        self.assertEqual(Product.objects.get(pk=first["product_id"]).price, 99000)
+
+    def test_validasi_sama_dengan_web(self):
+        response = self.client.post(self.url, self.data(title="", size="XXXL", condition="", price="500", weight="0"),
+                                    format="json")
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(set(response.json()), {"title", "size", "condition", "price", "weight"})
+        self.assertEqual(response.json()["price"], ["Isi harga minimal Rp1.000."])
+        self.assertFalse(Product.objects.exists())
+
+    def test_foto_iklan(self):
+        photos = [SimpleUploadedFile(f"foto{i}.jpg", b"img", content_type="image/jpeg") for i in range(2)]
+        response = self.client.post(self.url, {**self.data(), "photos": photos}, format="multipart")
+        self.assertEqual(response.status_code, 201)
+        product = Product.objects.get(pk=response.json()["product_id"])
+        self.assertTrue(product.image.startswith("/marketplace/foto/"))
+        self.assertEqual(product.extra_photos.count(), 1)
+
+        bad = SimpleUploadedFile("x.exe", b"MZ", content_type="application/octet-stream")
+        response = self.client.post(self.url, {**self.data(), "photos": [bad]}, format="multipart")
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("photos", response.json())
+
+    def test_barang_didonasikan_tidak_bisa_dijual(self):
+        Penawaran.objects.create(donatur=self.user, lembaga=make_user("panti", role="LEMBAGA"),
+                                 lemari_id=str(self.item.pk), nama_barang=self.item.name)
+        self.assertIsNotNone(self.client.get(self.url).json()["blocked"])
+        response = self.client.post(self.url, self.data(), format="json")
+        self.assertEqual(response.status_code, 400)
+        self.assertFalse(Product.objects.exists())
+
+    def test_barang_terjual_tidak_bisa_dijual_lagi(self):
+        product_id = self.client.post(self.url, self.data(), format="json").json()["product_id"]
+        Product.objects.filter(pk=product_id).update(is_sold=True)
+        self.assertEqual(self.client.post(self.url, self.data(), format="json").status_code, 400)
+        self.assertEqual(Product.objects.count(), 1)
+
+    def test_barang_orang_lain_dan_tamu(self):
+        other = WardrobeItem.objects.create(owner=make_user("ira"), name="Tas", category="tas", last_used="Lupa")
+        url = reverse("lemari:api_barang-jual", args=[other.pk])
+        self.assertEqual(self.client.post(url, self.data(), format="json").status_code, 404)
+        self.assertEqual(APIClient().get(self.url).status_code, 403)
