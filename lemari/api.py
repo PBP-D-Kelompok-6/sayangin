@@ -10,9 +10,23 @@ from rest_framework.response import Response
 
 from impact.api import CsrfExemptSessionAuthentication, IsPersonal
 from lemari.models import WardrobeItem
-from lemari.views import _status_barang, urutkan_barang
-from marketplace.forms import MAX_PHOTO_MB, PHOTO_TYPES
-from sayangin.pilihan import KATEGORI, UKURAN
+from lemari.views import (_status_barang, iklan_aktif, nilai_awal_iklan, simpan_iklan, urutkan_barang,
+                          validasi_iklan)
+from marketplace.forms import MAX_PHOTO_MB, MAX_PHOTOS, PHOTO_TYPES
+from sayangin.pilihan import KATEGORI, KONDISI, UKURAN
+
+# Kunci error dari validasi_iklan (dipakai template web) -> nama field di API
+FIELD_IKLAN = {"judul": "title", "kategori": "category", "ukuran": "size", "kondisi": "condition",
+               "harga": "price", "berat": "weight"}
+
+
+def _cek_foto(photo):
+    """Pesan error kalau file bukan foto yang boleh diunggah (aturan sama dengan Marketplace)."""
+    if Path(photo.name).suffix.lower() not in PHOTO_TYPES or not (photo.content_type or "").startswith("image/"):
+        return "Foto harus berupa gambar (JPG, PNG, WEBP, atau GIF)."
+    if photo.size > MAX_PHOTO_MB * 1024 * 1024:
+        return f"Foto lebih dari {MAX_PHOTO_MB} MB."
+    return ""
 
 # Pilihan "terakhir dipakai" yang ada di form web (tambah_barang.html)
 TERAKHIR_DIPAKAI = ["Kurang dari 1 bulan", "1–3 bulan lalu", "3–6 bulan lalu", "Lebih dari 6 bulan", "Lupa"]
@@ -66,12 +80,8 @@ class WardrobeItemSerializer(serializers.ModelSerializer):
 
     # Foto dikirim sebagai multipart (field "photo"); aturannya sama dengan foto Marketplace
     def validate_photo(self, photo):
-        if photo is None:
-            return photo
-        if Path(photo.name).suffix.lower() not in PHOTO_TYPES or not (photo.content_type or "").startswith("image/"):
-            raise serializers.ValidationError("Foto harus berupa gambar (JPG, PNG, WEBP, atau GIF).")
-        if photo.size > MAX_PHOTO_MB * 1024 * 1024:
-            raise serializers.ValidationError(f"Foto lebih dari {MAX_PHOTO_MB} MB.")
+        if photo is not None and (error := _cek_foto(photo)):
+            raise serializers.ValidationError(error)
         return photo
 
 
@@ -94,6 +104,72 @@ class WardrobeItemViewSet(viewsets.ModelViewSet):
 
     def perform_create(self, serializer):
         serializer.save(owner=self.request.user)  # pemilik diisi otomatis, bukan dari input
+
+    # GET  /lemari/api/barang/<id>/jual/ -> isian awal form jual (sama dengan halaman /lemari/jual/?item=<id>)
+    # POST /lemari/api/barang/<id>/jual/ -> tayangkan (atau ubah iklan) barang ini di Marketplace
+    # Isian: title, category, size, condition, condition_notes, price, weight, shipped_from;
+    # foto opsional "photos" (multipart, maks 4). Tanpa foto, foto barang di lemari yang dipakai.
+    @action(detail=True, methods=["get", "post"], url_path="jual")
+    def jual(self, request, pk=None):
+        item = self.get_object()
+        listing = iklan_aktif(request.user, item)
+        status = _status_barang(request.user).get(item.pk)
+        # Barang yang sudah terjual atau ditawarkan ke lembaga tidak bisa dijual (lagi)
+        blocked = ""
+        if status and status["jenis"] == "didonasikan":
+            blocked = "Barang ini sedang atau sudah didonasikan, jadi tidak bisa dijual."
+        elif status and listing is None:
+            blocked = "Barang ini sudah terjual."
+
+        if request.method == "GET":
+            return Response({
+                "values": nilai_awal_iklan(request.user, listing, item),
+                "listing_id": listing.pk if listing else None,
+                "product_id": listing.product_id if listing else None,
+                "blocked": blocked or None,
+                "pilihan": {
+                    "kategori": [{"value": value, "label": label} for value, label in KATEGORI],
+                    "ukuran": UKURAN,
+                    "kondisi": [{"value": value, "label": label} for value, label in KONDISI],
+                },
+            })
+
+        if blocked:
+            return Response({"detail": blocked}, status=400)
+
+        def text(name):
+            return str(request.data.get(name, "")).strip()
+
+        def integer(name):  # "120.000" atau "120,000" -> 120000 (sama dengan form web)
+            value = text(name).replace(".", "").replace(",", "")
+            return int(value) if value.isdigit() else None
+
+        values = {
+            "title": text("title"),
+            "category": text("category"),
+            "size": text("size"),
+            "condition": text("condition"),
+            "condition_notes": text("condition_notes"),
+            "price": integer("price"),
+            "weight": integer("weight"),
+            "shipped_from": text("shipped_from") or "Depok",
+        }
+        errors = {FIELD_IKLAN.get(key, key): [message] for key, message in validasi_iklan(values).items()}
+        photos = request.FILES.getlist("photos")
+        if len(photos) > MAX_PHOTOS:
+            errors["photos"] = [f"Maksimal {MAX_PHOTOS} foto."]
+        elif photo_errors := [error for photo in photos if (error := _cek_foto(photo))]:
+            errors["photos"] = photo_errors[:1]
+        if errors:
+            return Response(errors, status=400)
+
+        is_new = listing is None
+        listing = simpan_iklan(request.user, listing, item, values, photos)
+        return Response({
+            "listing_id": listing.pk,
+            "product_id": listing.product_id,
+            "item": WardrobeItemSerializer(item, context={"request": request}).data,  # status kini "Dijual"
+        }, status=201 if is_new else 200)
 
     # POST /lemari/api/barang/<id>/toggle-reminder/ (sama dengan tombol pengingat di web)
     @action(detail=True, methods=["post"], url_path="toggle-reminder")
