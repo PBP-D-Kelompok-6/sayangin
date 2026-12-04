@@ -158,79 +158,63 @@ class MainAuthAndRoleApiTests(APITestCase):
             self.assertEqual(r_unconf.status_code, 503)
             self.assertEqual(r_unconf.json()["status"], "error")
 
-    def test_pbp_django_auth_endpoints_login_logout_register(self):
+    def test_pbp_django_auth_form_encoded_compatibility_on_api_auth(self):
         # Pakai Django Client standar dengan enforce_csrf_checks=True & form-encoded POST
         # persis seperti pbp_django_auth CookieRequest dari Flutter.
         flutter = Client(enforce_csrf_checks=True)
 
-        # 1. Login gagal -> 401 dengan status: false
-        bad = flutter.post(reverse("main:auth_login"), {"username": "nadia", "password": "wrong"})
-        self.assertEqual(bad.status_code, 401)
-        self.assertEqual(
-            bad.json(),
-            {"status": False, "message": "Email/username atau kata sandi salah."},
-        )
+        # 1. Login gagal -> 400 dengan status: "error"
+        bad = flutter.post(reverse("main:api_login"), {"username": "nadia", "password": "wrong"})
+        self.assertEqual(bad.status_code, 400)
+        self.assertEqual(bad.json()["status"], "error")
 
         # 2. Login berhasil pakai username -> 200, session cookie terbentuk, role PERSONAL
-        ok_user = flutter.post(reverse("main:auth_login"), {"username": "nadia", "password": "password123"})
+        ok_user = flutter.post(reverse("main:api_login"), {"username": "nadia", "password": "password123"})
         self.assertEqual(ok_user.status_code, 200)
-        self.assertEqual(
-            ok_user.json(),
-            {
-                "status": True,
-                "message": "Login berhasil",
-                "username": "nadia",
-                "role": "PERSONAL",
-            },
-        )
+        ok_user_data = ok_user.json()
+        self.assertEqual(ok_user_data["status"], "ok")
+        self.assertEqual(ok_user_data["user"]["username"], "nadia")
+        self.assertEqual(ok_user_data["user"]["role"], "PERSONAL")
         self.assertIn("sessionid", ok_user.cookies)
         self.assertEqual(flutter.get(reverse("main:api_auth_me")).status_code, 200)
 
-        # 3. Logout tanpa CSRF token -> 200 & session terhapus
-        out = flutter.post(reverse("main:auth_logout"))
+        # 3. Logout tanpa CSRF token -> 200 & session terhapus (dan idempoten saat sudah keluar)
+        out = flutter.post(reverse("main:api_logout"))
         self.assertEqual(out.status_code, 200)
-        self.assertEqual(out.json(), {"status": True, "message": "Logout berhasil"})
+        self.assertEqual(out.json()["status"], "ok")
         self.assertEqual(flutter.get(reverse("main:api_auth_me")).status_code, 403)
+        out_again = flutter.post(reverse("main:api_logout"))
+        self.assertEqual(out_again.status_code, 200)
 
         # 4. Login pakai email di field `username` untuk akun LEMBAGA -> role LEMBAGA
         ok_email = flutter.post(
-            reverse("main:auth_login"),
+            reverse("main:api_login"),
             {"username": "panti@email.com", "password": "password123"},
         )
         self.assertEqual(ok_email.status_code, 200)
-        self.assertEqual(
-            ok_email.json(),
-            {
-                "status": True,
-                "message": "Login berhasil",
-                "username": "panti_harapan",
-                "role": "LEMBAGA",
-            },
-        )
-        flutter.post(reverse("main:auth_logout"))
+        ok_email_data = ok_email.json()
+        self.assertEqual(ok_email_data["status"], "ok")
+        self.assertEqual(ok_email_data["user"]["username"], "panti_harapan")
+        self.assertEqual(ok_email_data["user"]["role"], "LEMBAGA")
+        flutter.post(reverse("main:api_logout"))
 
-        # 5. Register dari HP (/auth/register/)
+        # 5. Register form-encoded dari HP (/api/auth/register/)
         bad_reg = flutter.post(
-            reverse("main:auth_register"),
+            reverse("main:api_register"),
             {"username": "baru", "email": "bukan-email", "password": "123"},
         )
         self.assertEqual(bad_reg.status_code, 400)
-        self.assertIs(bad_reg.json()["status"], False)
+        self.assertEqual(bad_reg.json()["status"], "error")
 
         ok_reg = flutter.post(
-            reverse("main:auth_register"),
+            reverse("main:api_register"),
             {"username": "renates", "email": "rena.hp@email.com", "password": "password123"},
         )
         self.assertEqual(ok_reg.status_code, 201)
-        self.assertEqual(
-            ok_reg.json(),
-            {
-                "status": True,
-                "message": "Akun berhasil dibuat.",
-                "username": "renates",
-                "role": "PERSONAL",
-            },
-        )
+        ok_reg_data = ok_reg.json()
+        self.assertEqual(ok_reg_data["status"], "ok")
+        self.assertEqual(ok_reg_data["user"]["username"], "renates")
+        self.assertEqual(ok_reg_data["user"]["role"], "PERSONAL")
         self.assertEqual(flutter.get(reverse("main:api_auth_me")).status_code, 200)
 
 
