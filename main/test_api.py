@@ -217,6 +217,24 @@ class MainAuthAndRoleApiTests(APITestCase):
         self.assertEqual(ok_reg_data["user"]["role"], "PERSONAL")
         self.assertEqual(flutter.get(reverse("main:api_auth_me")).status_code, 200)
 
+    def test_cors_allows_localhost_flutter_web_and_rejects_untrusted_origin(self):
+        client = Client()
+        allowed = client.post(
+            reverse("main:api_login"),
+            {"identity": "nadia@email.com", "password": "password123"},
+            HTTP_ORIGIN="http://localhost:54321",
+        )
+        self.assertEqual(allowed.status_code, 200)
+        self.assertEqual(allowed["Access-Control-Allow-Origin"], "http://localhost:54321")
+        self.assertEqual(allowed["Access-Control-Allow-Credentials"], "true")
+
+        blocked = client.post(
+            reverse("main:api_login"),
+            {"identity": "nadia@email.com", "password": "password123"},
+            HTTP_ORIGIN="https://evil.example.com",
+        )
+        self.assertNotIn("Access-Control-Allow-Origin", blocked)
+
 
 class MainAddressAndProfileViewSetTests(APITestCase):
     def setUp(self):
