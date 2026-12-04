@@ -1,4 +1,8 @@
+import tempfile
+
 from django.contrib.auth.models import User
+from django.core.files.uploadedfile import SimpleUploadedFile
+from django.test import override_settings
 from django.urls import reverse
 from rest_framework.test import APIClient, APITestCase
 
@@ -70,6 +74,34 @@ class LemariApiTest(APITestCase):
         self.assertEqual(response.status_code, 400)
         self.assertEqual(set(response.json()), {"name", "category", "last_used"})
 
+    # foto dikirim multipart dari Flutter, lalu disajikan lewat lemari:wardrobe_photo
+    def test_tambah_dan_ganti_foto(self):
+        with tempfile.TemporaryDirectory() as media, override_settings(MEDIA_ROOT=media):
+            photo = SimpleUploadedFile("kemeja.jpg", b"fake-image", content_type="image/jpeg")
+            response = self.client.post(reverse("lemari:api_barang-list"),
+                                        {"name": "Kemeja", "category": "atasan", "last_used": "Lupa", "photo": photo},
+                                        format="multipart")
+            self.assertEqual(response.status_code, 201)
+            item_id = response.json()["id"]
+            self.assertEqual(response.json()["photo_url"], f"http://testserver/lemari/foto/{item_id}/")
+            served = self.client.get(response.json()["photo_url"])
+            self.assertEqual(served.status_code, 200)
+            served.close()  # FileResponse menahan file; di Windows harus ditutup sebelum folder dihapus
+
+            new_photo = SimpleUploadedFile("baru.png", b"fake-png", content_type="image/png")
+            response = self.client.patch(reverse("lemari:api_barang-detail", args=[item_id]),
+                                         {"photo": new_photo}, format="multipart")
+            self.assertEqual(response.status_code, 200)
+            self.assertTrue(WardrobeItem.objects.get(pk=item_id).photo.name.endswith(".png"))
+
+    def test_foto_bukan_gambar_ditolak(self):
+        bad = SimpleUploadedFile("virus.exe", b"MZ", content_type="application/octet-stream")
+        response = self.client.post(reverse("lemari:api_barang-list"),
+                                    {"name": "Kemeja", "category": "atasan", "last_used": "Lupa", "photo": bad},
+                                    format="multipart")
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("photo", response.json())
+
     def test_toggle_pengingat_dan_ringkasan(self):
         item = self.make_item()
         self.assertEqual(len(self.client.get(reverse("lemari:api_ringkasan")).json()["reminders"]), 1)
@@ -80,3 +112,4 @@ class LemariApiTest(APITestCase):
         self.assertEqual(data["total"], 1)
         self.assertEqual(data["reminders"], [])
         self.assertIn({"value": "atasan", "label": "Atasan"}, data["pilihan"]["kategori"])
+        self.assertIn("M", data["pilihan"]["ukuran"])

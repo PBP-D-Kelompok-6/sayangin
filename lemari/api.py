@@ -1,6 +1,8 @@
 # API Lemari Digital untuk aplikasi Flutter, dibuat dengan Django REST Framework
 # Disambungkan di lemari/urls.py dengan awalan "api/" -> /lemari/api/...
 # Aturan (urutan, filter tab, status dijual/didonasikan, validasi) sama dengan halaman web di views.py
+from pathlib import Path
+
 from django.urls import reverse
 from rest_framework import serializers, viewsets
 from rest_framework.decorators import action, api_view, authentication_classes, permission_classes
@@ -9,7 +11,8 @@ from rest_framework.response import Response
 from impact.api import CsrfExemptSessionAuthentication, IsPersonal
 from lemari.models import WardrobeItem
 from lemari.views import _status_barang, urutkan_barang
-from sayangin.pilihan import KATEGORI
+from marketplace.forms import MAX_PHOTO_MB, PHOTO_TYPES
+from sayangin.pilihan import KATEGORI, UKURAN
 
 # Pilihan "terakhir dipakai" yang ada di form web (tambah_barang.html)
 TERAKHIR_DIPAKAI = ["Kurang dari 1 bulan", "1–3 bulan lalu", "3–6 bulan lalu", "Lebih dari 6 bulan", "Lupa"]
@@ -61,6 +64,16 @@ class WardrobeItemSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError("Isi kapan terakhir dipakai.")
         return value.strip()
 
+    # Foto dikirim sebagai multipart (field "photo"); aturannya sama dengan foto Marketplace
+    def validate_photo(self, photo):
+        if photo is None:
+            return photo
+        if Path(photo.name).suffix.lower() not in PHOTO_TYPES or not (photo.content_type or "").startswith("image/"):
+            raise serializers.ValidationError("Foto harus berupa gambar (JPG, PNG, WEBP, atau GIF).")
+        if photo.size > MAX_PHOTO_MB * 1024 * 1024:
+            raise serializers.ValidationError(f"Foto lebih dari {MAX_PHOTO_MB} MB.")
+        return photo
+
 
 # CRUD barang lemari: /lemari/api/barang/ dan /lemari/api/barang/<id>/
 # daftar bisa diurutkan & difilter sama dengan web: ?sort=listed|usage|category&tab=dijual|didonasikan
@@ -108,6 +121,7 @@ def ringkasan_api(request):
         "reminders": WardrobeItemSerializer(reminders, many=True, context=context).data,
         "pilihan": {
             "kategori": [{"value": value, "label": label} for value, label in KATEGORI],
+            "ukuran": UKURAN,
             "terakhir_dipakai": TERAKHIR_DIPAKAI,
         },
     })
