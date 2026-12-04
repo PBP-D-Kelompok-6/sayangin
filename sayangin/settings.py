@@ -30,16 +30,34 @@ SECRET_KEY = os.getenv("SECRET_KEY", "fallback?")
 # SECURITY WARNING: don't run with debug turned on in production!
 DEBUG = not PRODUCTION
 
-ALLOWED_HOSTS = ["localhost", "127.0.0.1", "muhammad-ghazi51-sayang-in.pws.cs.ui.ac.id"]
+ALLOWED_HOSTS = [
+    "localhost",
+    "127.0.0.1",
+    "10.0.2.2",
+    "muhammad-ghazi51-sayang-in.pws.cs.ui.ac.id",
+]
 
 CSRF_TRUSTED_ORIGINS = [
     "https://muhammad-ghazi51-sayang-in.pws.cs.ui.ac.id",
     "https://localhost:8000",
     "https://127.0.0.1:8000",
+    "http://localhost:8000",
+    "http://127.0.0.1:8000",
 ]
 
 CSRF_COOKIE_SECURE = PRODUCTION
 SESSION_COOKIE_SECURE = PRODUCTION
+CSRF_COOKIE_SAMESITE = "None" if PRODUCTION else "Lax"
+SESSION_COOKIE_SAMESITE = "None" if PRODUCTION else "Lax"
+
+CORS_ALLOW_CREDENTIALS = True
+CORS_ALLOWED_ORIGINS = [
+    "https://muhammad-ghazi51-sayang-in.pws.cs.ui.ac.id",
+]
+CORS_ALLOWED_ORIGIN_REGEXES = [
+    r"^http://localhost(:\d+)?$",
+    r"^http://127\.0\.0\.1(:\d+)?$",
+]
 if PRODUCTION:
     SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
 
@@ -57,12 +75,14 @@ INSTALLED_APPS = [
     'impact',
     'marketplace',
     'lemari',
+    'corsheaders',
     'rest_framework',
 ]
 
 MIDDLEWARE = [
     "django.middleware.security.SecurityMiddleware",
     "whitenoise.middleware.WhiteNoiseMiddleware",
+    "corsheaders.middleware.CorsMiddleware",
     "django.contrib.sessions.middleware.SessionMiddleware",
     "django.middleware.common.CommonMiddleware",
     "django.middleware.csrf.CsrfViewMiddleware",
