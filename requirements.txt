@@ -7,3 +7,4 @@ urllib3
 python-dotenv
 django-tailwind
 djangorestframework
+django-cors-headers
