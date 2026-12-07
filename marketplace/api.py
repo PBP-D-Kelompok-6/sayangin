@@ -11,8 +11,10 @@ from main.permissions import IsPersonal  # keranjang & pesanan hanya untuk akun 
 from marketplace.models import CartItem, Order, Product
 from marketplace.templatetags.rupiah import rupiah
 from main.models import UserAddress
-from marketplace.views import (ADDRESS_FIELDS, _address_to_checkout_dict, _cart_groups, _create_orders,
-                               _shipping_details, _subtotal, _user_saved_addresses, filter_products)
+from marketplace.forms import SIZES, ProductForm
+from marketplace.views import (ADDRESS_FIELDS, SELLER_NEXT_LABEL, _address_to_checkout_dict, _cart_groups,
+                               _create_orders, _own_product, _save_product, _shipping_details, _status_counts,
+                               _subtotal, _user_saved_addresses, apply_order_action, filter_products)
 
 
 class CsrfExemptSessionAuthentication(SessionAuthentication):
@@ -50,13 +52,17 @@ class ProductSerializer(serializers.ModelSerializer):
 class ProductDetailSerializer(ProductSerializer):
     photos = serializers.SerializerMethodField()
     in_cart = serializers.SerializerMethodField()
+    is_mine = serializers.SerializerMethodField()
 
     class Meta(ProductSerializer.Meta):
         fields = ProductSerializer.Meta.fields + ['description', 'condition_note', 'used_duration',
-                                                  'weight_grams', 'photos', 'in_cart']
+                                                  'weight_grams', 'photos', 'in_cart', 'is_mine']
 
     def get_photos(self, product):
         return [_absolute(self.context['request'], p) for p in product.photos]
+
+    def get_is_mine(self, product):
+        return product.seller == self.context['request'].user
 
     def get_in_cart(self, product):
         user = self.context['request'].user
@@ -83,13 +89,33 @@ class OrderSerializer(serializers.ModelSerializer):
 
 class OrderDetailSerializer(OrderSerializer):
     steps = serializers.SerializerMethodField()
+    is_seller = serializers.SerializerMethodField()
+    next_action = serializers.SerializerMethodField()
 
     class Meta(OrderSerializer.Meta):
         fields = OrderSerializer.Meta.fields + ['recipient', 'phone', 'address', 'city', 'tracking_number',
-                                                'eta', 'steps']
+                                                'eta', 'steps', 'is_seller', 'next_action']
 
     def get_steps(self, order):
         return order.steps()
+
+    def get_is_seller(self, order):
+        return order.seller == self.context['request'].user
+
+    def get_next_action(self, order):
+        """Tombol untuk yang sedang melihat: {action, label} atau null (sama dengan halaman web)."""
+        user = self.context['request'].user
+        if order.seller == user and order.status in SELLER_NEXT_LABEL:
+            return {'action': 'advance', 'label': SELLER_NEXT_LABEL[order.status]}
+        if order.buyer == user and order.status == 'tiba':
+            return {'action': 'confirm', 'label': 'Pesanan diterima'}
+        return None
+
+
+# Barang milik penjual: ada status draf/terjual dan isian yang dibutuhkan form ubah barang
+class MyProductSerializer(ProductSerializer):
+    class Meta(ProductSerializer.Meta):
+        fields = ProductSerializer.Meta.fields + ['condition_note', 'weight_grams', 'is_draft', 'is_sold']
 
 
 # ---------- Katalog (boleh tanpa login) ----------
@@ -242,12 +268,79 @@ def orders_api(request):
     return Response(OrderSerializer(orders, many=True, context={'request': request}).data)
 
 
-# GET /marketplace/api/pesanan/<id>/ -> hanya pembeli atau penjualnya; orang lain dapat 404
-@api_view(['GET'])
+# GET  /marketplace/api/pesanan/<id>/ -> hanya pembeli atau penjualnya; orang lain dapat 404
+# POST /marketplace/api/pesanan/<id>/ {action: advance (penjual) | confirm (pembeli, "Pesanan diterima")}
+@api_view(['GET', 'POST'])
 @authentication_classes([CsrfExemptSessionAuthentication])
 @permission_classes([IsPersonal])
 def order_api(request, pk):
     order = get_object_or_404(Order.objects.select_related('buyer', 'seller').prefetch_related('items'), pk=pk)
     if request.user not in (order.buyer, order.seller):
         return Response({'detail': 'Pesanan tidak ditemukan.'}, status=status.HTTP_404_NOT_FOUND)
+    if request.method == 'POST' and not apply_order_action(order, request.user, request.data.get('action')):
+        return Response({'detail': 'Status pesanan ini tidak bisa diubah olehmu sekarang.'},
+                        status=status.HTTP_400_BAD_REQUEST)
     return Response(OrderDetailSerializer(order, context={'request': request}).data)
+
+
+# GET /marketplace/api/penjualan/ -> pesanan yang masuk ke penjual (barangku yang dibeli orang)
+@api_view(['GET'])
+@authentication_classes([CsrfExemptSessionAuthentication])
+@permission_classes([IsPersonal])
+def sales_api(request):
+    orders = Order.objects.filter(seller=request.user).prefetch_related('items').select_related('buyer', 'seller')
+    return Response(OrderSerializer(orders, many=True, context={'request': request}).data)
+
+
+# ---------- Jualanku: barang milik penjual (sama dengan /marketplace/barang-saya/ di web) ----------
+
+def _form_errors(form):
+    return Response({field: list(errors) for field, errors in form.errors.items()}, status=status.HTTP_400_BAD_REQUEST)
+
+
+# GET  /marketplace/api/jualanku/ -> barang tayang/draf/terjual, pesanan yang perlu diproses, pilihan form
+# POST /marketplace/api/jualanku/ multipart: name, category, size, condition, condition_note, price,
+#      weight_grams, city, photos (1-4 file), action ("draft" = simpan draf) -> barang baru
+@api_view(['GET', 'POST'])
+@authentication_classes([CsrfExemptSessionAuthentication])
+@permission_classes([IsPersonal])
+def my_products_api(request):
+    if request.method == 'POST':
+        form = ProductForm(request.POST, request.FILES)
+        if not form.is_valid():
+            return _form_errors(form)
+        product = _save_product(request, form)
+        return Response(MyProductSerializer(product, context={'request': request}).data, status=status.HTTP_201_CREATED)
+    items = Product.objects.filter(seller=request.user)
+    context = {'request': request}
+    own_orders = Order.objects.filter(seller=request.user)
+    return Response({
+        'available': MyProductSerializer(items.available(), many=True, context=context).data,
+        'drafts': MyProductSerializer(items.filter(is_draft=True), many=True, context=context).data,
+        'sold': MyProductSerializer(items.filter(is_sold=True), many=True, context=context).data,
+        'to_handle': OrderSerializer(own_orders.filter(status__in=list(SELLER_NEXT_LABEL))
+                                     .prefetch_related('items').select_related('buyer', 'seller'),
+                                     many=True, context=context).data,
+        'sale_counts': [{'label': label, 'count': n} for label, n in _status_counts(own_orders)],
+        'categories': [{'value': v, 'label': l} for v, l in Product.CATEGORY_CHOICES],
+        'conditions': [{'value': v, 'label': l} for v, l in Product.CONDITION_CHOICES],
+        'sizes': SIZES,
+    })
+
+
+# POST   /marketplace/api/jualanku/<id>/ multipart (isian sama dengan tambah; tanpa foto = foto lama tetap)
+# DELETE /marketplace/api/jualanku/<id>/
+# Hanya pemilik dan hanya selama belum terjual (views._own_product), sama dengan web.
+@api_view(['POST', 'DELETE'])
+@authentication_classes([CsrfExemptSessionAuthentication])
+@permission_classes([IsPersonal])
+def my_product_api(request, pk):
+    product = _own_product(request, pk)
+    if request.method == 'DELETE':
+        product.delete()
+        return Response(status=status.HTTP_204_NO_CONTENT)
+    form = ProductForm(request.POST, request.FILES, instance=product)
+    if not form.is_valid():
+        return _form_errors(form)
+    product = _save_product(request, form)
+    return Response(MyProductSerializer(product, context={'request': request}).data)

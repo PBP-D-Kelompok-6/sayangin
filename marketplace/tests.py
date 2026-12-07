@@ -546,3 +546,73 @@ class SeedMarketplaceTest(TestCase):
 
         call_command('seed_marketplace', stdout=StringIO())  # dijalankan ulang tidak dobel
         self.assertEqual(Product.objects.count(), 100)
+
+
+@override_settings(STORAGES={'staticfiles': {'BACKEND': 'django.contrib.staticfiles.storage.StaticFilesStorage'}})
+class SellerApiTest(TestCase):
+    """API penjual untuk Flutter: Jualanku (CRUD barang), pesanan masuk, dan perubahan status pesanan."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        storage = patch.object(views, 'PHOTOS', FileSystemStorage(location=tmp.name, base_url='/marketplace/foto/'))
+        storage.start()
+        self.addCleanup(storage.stop)
+        self.seller = User.objects.create_user('nadia', password='x')
+        self.buyer = User.objects.create_user('ira', password='x')
+
+    def _photo(self):
+        return SimpleUploadedFile('a.gif', b'GIF89a\x01\x00\x01\x00\x00\x00\x00;', content_type='image/gif')
+
+    def test_jualanku_create_edit_delete(self):
+        url = reverse('marketplace:api_my_products')
+        self.assertEqual(self.client.get(url).status_code, 403)  # wajib login
+        self.client.login(username='nadia', password='x')
+        fields = {'name': 'Blazer wol', 'category': 'atasan', 'size': 'M', 'condition': 'terawat', 'price': 150000,
+                  'weight_grams': 800, 'city': 'Jakarta'}
+        r = self.client.post(url, fields)  # tanpa foto ditolak, pesan sama dengan web
+        self.assertEqual(r.status_code, 400)
+        self.assertIn('photos', r.json())
+        r = self.client.post(url, {**fields, 'photos': self._photo()})
+        self.assertEqual(r.status_code, 201)
+        pk = r.json()['id']
+        self.assertTrue(self.client.get(reverse('marketplace:api_product', args=[pk])).json()['is_mine'])
+        data = self.client.get(url).json()
+        self.assertEqual([p['name'] for p in data['available']], ['Blazer wol'])
+        self.assertIn('M', data['sizes'])
+        # ubah tanpa foto baru: foto lama tetap; "draft" menyembunyikan dari katalog
+        r = self.client.post(reverse('marketplace:api_my_product', args=[pk]), {**fields, 'price': 120000, 'action': 'draft'})
+        self.assertEqual((r.status_code, r.json()['price'], r.json()['is_draft']), (200, 120000, True))
+        # orang lain tidak bisa mengubah atau menghapus
+        self.client.login(username='ira', password='x')
+        self.assertEqual(self.client.delete(reverse('marketplace:api_my_product', args=[pk])).status_code, 404)
+        self.client.login(username='nadia', password='x')
+        self.assertEqual(self.client.delete(reverse('marketplace:api_my_product', args=[pk])).status_code, 204)
+        self.assertFalse(Product.objects.filter(pk=pk).exists())
+
+    def test_seller_advances_and_buyer_confirms(self):
+        product = Product.objects.create(seller=self.seller, name='Tas', price=50000, category='tas',
+                                         condition='terawat', city='Bandung', image='x.jpg', is_sold=True)
+        order = Order(buyer=self.buyer, seller=self.seller, recipient='Ira', phone='08', address='Jl', city='Depok',
+                      courier='reguler', shipping_cost=15000, payment_method='transfer')
+        order.set_status('dibayar')
+        order.save()
+        order.items.create(product=product, name=product.name, price=product.price, image=product.image)
+        url = reverse('marketplace:api_order', args=[order.pk])
+
+        self.client.login(username='ira', password='x')
+        self.assertIsNone(self.client.get(url).json()['next_action'])  # pembeli menunggu penjual
+        self.assertEqual(self.client.post(url, {'action': 'advance'}).status_code, 400)  # pembeli tidak bisa memajukan
+
+        self.client.login(username='nadia', password='x')
+        self.assertEqual([o['code'] for o in self.client.get(reverse('marketplace:api_sales')).json()], [order.code])
+        self.assertEqual(self.client.get(reverse('marketplace:api_my_products')).json()['to_handle'][0]['id'], order.pk)
+        for expected in ['dikemas', 'dikirim', 'tiba']:
+            r = self.client.post(url, {'action': 'advance'})
+            self.assertEqual(r.json()['status'], expected)
+        self.assertTrue(r.json()['tracking_number'].startswith('JNE'))
+        self.assertIsNone(r.json()['next_action'])  # setelah tiba giliran pembeli
+
+        self.client.login(username='ira', password='x')
+        self.assertEqual(self.client.get(url).json()['next_action'], {'action': 'confirm', 'label': 'Pesanan diterima'})
+        self.assertEqual(self.client.post(url, {'action': 'confirm'}).json()['status'], 'selesai')

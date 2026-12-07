@@ -770,6 +770,25 @@ def orders(request):
     })
 
 
+SELLER_NEXT_LABEL = {'dibayar': 'Tandai dikemas', 'dikemas': 'Tandai dikirim', 'dikirim': 'Tandai tiba'}
+
+
+def apply_order_action(order, user, action):
+    """Penjual memajukan status (kemas -> kirim -> tiba); pembeli menandai pesanan diterima (tiba -> selesai).
+    Dipakai halaman web dan API aplikasi. Mengembalikan True kalau status berubah."""
+    keys = [key for key, _ in Order.STATUS_CHOICES]
+    if action == 'advance' and order.seller == user and order.status in SELLER_NEXT_LABEL:
+        order.set_status(keys[order.status_index + 1])
+        if order.status == 'dikirim':
+            order.tracking_number = 'JNE' + get_random_string(10, '0123456789')
+    elif action == 'confirm' and order.buyer == user and order.status == 'tiba':
+        order.set_status('selesai')
+    else:
+        return False
+    order.save()
+    return True
+
+
 @login_required
 def order_detail(request, pk):
     order = get_object_or_404(Order.objects.select_related('buyer', 'seller'), pk=pk)
@@ -778,21 +797,10 @@ def order_detail(request, pk):
         return redirect('marketplace:orders')
 
     if request.method == 'POST':
-        action = request.POST.get('action')
-        keys = [key for key, _ in Order.STATUS_CHOICES]
-        if action == 'advance' and is_seller and order.status in ('dibayar', 'dikemas', 'dikirim'):
-            order.set_status(keys[order.status_index + 1])
-            if order.status == 'dikirim':
-                order.tracking_number = 'JNE' + get_random_string(10, '0123456789')
-            order.save()
-        elif action == 'confirm' and is_buyer and order.status == 'tiba':
-            order.set_status('selesai')
-            order.save()
+        apply_order_action(order, request.user, request.POST.get('action'))
         return redirect('marketplace:order_detail', pk=pk)
 
-    next_label = None
-    if is_seller and order.status in ('dibayar', 'dikemas', 'dikirim'):
-        next_label = {'dibayar': 'Tandai dikemas', 'dikemas': 'Tandai dikirim', 'dikirim': 'Tandai tiba'}[order.status]
+    next_label = SELLER_NEXT_LABEL.get(order.status) if is_seller else None
     title, emphasis = Order.STATUS_TITLE[order.status]
     return render(request, 'marketplace/order_detail.html', {
         'order': order, 'steps': order.steps(), 'is_buyer': is_buyer, 'next_label': next_label,
