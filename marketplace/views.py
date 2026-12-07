@@ -86,17 +86,19 @@ def _other_keywords(q):
     return [o for o in dict.fromkeys(options) if o and o != q.lower()][:3]
 
 
-def catalog(request):
+def filter_products(params):
+    """Filter katalog dari query string; dipakai halaman web dan API Flutter (api.py) supaya hasilnya sama."""
     products = Product.objects.available().select_related('seller')
-    q = request.GET.get('q', '').strip()
-    categories = request.GET.getlist('kategori')
-    conditions = request.GET.getlist('kondisi')
-    sizes = request.GET.getlist('ukuran')
-    city = request.GET.get('lokasi', '')
-    seller = request.GET.get('penjual', '')
-    price_min = _int_or_none(request.GET.get('min'))
-    price_max = _int_or_none(request.GET.get('maks'))
-    sort = request.GET.get('urut', 'terbaru')
+    q = params.get('q', '').strip()
+    # nilai kosong (mis. ?kategori= dari aplikasi) berarti "semua", bukan "kategori kosong"
+    categories = [c for c in params.getlist('kategori') if c]
+    conditions = [c for c in params.getlist('kondisi') if c]
+    sizes = [s for s in params.getlist('ukuran') if s]
+    city = params.get('lokasi', '')
+    seller = params.get('penjual', '')
+    price_min = _int_or_none(params.get('min'))
+    price_max = _int_or_none(params.get('maks'))
+    sort = params.get('urut', 'terbaru')
 
     if q:
         products = products.filter(name__icontains=q)
@@ -114,7 +116,18 @@ def catalog(request):
         products = products.filter(price__gte=price_min)
     if price_max is not None:
         products = products.filter(price__lte=price_max)
-    products = products.order_by(SORTS.get(sort, '-created_at'))
+    return products.order_by(SORTS.get(sort, '-created_at'))
+
+
+def catalog(request):
+    products = filter_products(request.GET)
+    q = request.GET.get('q', '').strip()
+    categories = request.GET.getlist('kategori')
+    conditions = request.GET.getlist('kondisi')
+    sizes = request.GET.getlist('ukuran')
+    city = request.GET.get('lokasi', '')
+    seller = request.GET.get('penjual', '')
+    sort = request.GET.get('urut', 'terbaru')
 
     # Gelembung filter aktif: tiap gelembung adalah link yang membuang satu nilai.
     labels = {
@@ -206,7 +219,8 @@ def _save_product(request, form):
     """Simpan barang + foto upload. Tombol "Simpan draf" menyimpan tanpa menayangkan."""
     product = form.save(commit=False)
     product.seller = request.user
-    product.is_draft = request.POST.get('action') == 'draft'
+    data = getattr(request, 'data', request.POST)
+    product.is_draft = data.get('action') == 'draft' if hasattr(data, 'get') else False
     if photos := form.cleaned_data['photos']:  # foto baru menggantikan semua foto lama
         paths = [PHOTOS.url(PHOTOS.save(f'{get_random_string(16)}{PHOTO_TYPES[Path(f.name).suffix.lower()]}', f)) for f in photos]
         product.image = paths[0]
@@ -286,7 +300,7 @@ def _is_ajax(request):
 
 
 def _cart_count(user):
-    return CartItem.objects.filter(user=user, product__is_sold=False).count()
+    return CartItem.objects.filter(user=user, product__is_sold=False, product__is_draft=False).count()
 
 
 @login_required
@@ -351,7 +365,7 @@ def products_api(request):
 
 def _cart_groups(user):
     """Isi keranjang yang masih tersedia, dikelompokkan per penjual."""
-    items = (CartItem.objects.filter(user=user, product__is_sold=False)
+    items = (CartItem.objects.filter(user=user, product__is_sold=False, product__is_draft=False)
              .select_related('product__seller').order_by('product__seller_id', '-added_at'))
     return [(seller, list(group)) for seller, group in groupby(items, key=lambda i: i.product.seller)]
 
@@ -597,18 +611,10 @@ def checkout_address(request):
     })
 
 
-@login_required
-def checkout_shipping(request):
-    groups = _cart_groups(request.user)
-    address = _resolve_active_checkout_address(request)
-    if not groups:
-        return redirect('marketplace:cart')
-    if not address or not all(address.get(f) for f in ADDRESS_FIELDS):
-        return redirect('marketplace:checkout_address')
-
-    # Ongkir per penjual via RajaOngkir (memanfaatkan kode pos / destination ID profil bila tersedia).
-    details = {}
-    weights = {}
+def _shipping_details(groups, address):
+    """Ongkir per penjual via RajaOngkir (memanfaatkan kode pos / destination ID profil bila tersedia).
+    Dipakai checkout web dan API Flutter."""
+    details, weights = {}, {}
     for s, items in groups:
         weight_grams = sum(i.product.weight_grams for i in items)
         weights[str(s.pk)] = weight_grams
@@ -622,7 +628,49 @@ def checkout_shipping(request):
             origin_postal_code=origin_postal,
             origin_id=origin_id,
         )
+    return details, weights
 
+
+def _create_orders(user, groups, address, couriers, cost, payment):
+    """Satu pesanan per penjual, barang ditandai terjual, keranjang dikosongkan. Dipakai web dan API Flutter."""
+    with transaction.atomic():
+        orders = []
+        for seller, items in groups:
+            courier = couriers[str(seller.pk)]
+            order = Order(
+                buyer=user,
+                seller=seller,
+                courier=courier,
+                shipping_cost=cost[str(seller.pk)],
+                payment_method=payment,
+                recipient=address['recipient'],
+                phone=address['phone'],
+                address_label=address.get('label_display') or address.get('label') or '',
+                address=address['address'],
+                city=address['city'],
+                postal_code=address.get('postal_code', ''),
+            )
+            order.set_status('dibayar')
+            order.save()
+            OrderItem.objects.bulk_create([
+                OrderItem(order=order, product=i.product, name=i.product.name,
+                          price=i.product.price, image=i.product.image) for i in items])
+            Product.objects.filter(pk__in=[i.product_id for i in items]).update(is_sold=True)
+            orders.append(order)
+        CartItem.objects.filter(user=user).delete()
+    return orders
+
+
+@login_required
+def checkout_shipping(request):
+    groups = _cart_groups(request.user)
+    address = _resolve_active_checkout_address(request)
+    if not groups:
+        return redirect('marketplace:cart')
+    if not address or not all(address.get(f) for f in ADDRESS_FIELDS):
+        return redirect('marketplace:checkout_address')
+
+    details, weights = _shipping_details(groups, address)
     costs = {k: d['costs'] for k, d in details.items()}
     courier_labels = {k: d['labels'] for k, d in details.items()}
     chosen = request.session.get('checkout_couriers', {})
@@ -679,31 +727,7 @@ def checkout_payment(request):
         if payment not in dict(Order.PAYMENT_CHOICES):
             error = 'Pilih metode pembayaran.'
         else:
-            with transaction.atomic():
-                orders = []
-                for seller, items in groups:
-                    courier = couriers[str(seller.pk)]
-                    order = Order(
-                        buyer=request.user,
-                        seller=seller,
-                        courier=courier,
-                        shipping_cost=cost[str(seller.pk)],
-                        payment_method=payment,
-                        recipient=address['recipient'],
-                        phone=address['phone'],
-                        address_label=address.get('label_display') or address.get('label') or '',
-                        address=address['address'],
-                        city=address['city'],
-                        postal_code=address.get('postal_code', ''),
-                    )
-                    order.set_status('dibayar')
-                    order.save()
-                    OrderItem.objects.bulk_create([
-                        OrderItem(order=order, product=i.product, name=i.product.name,
-                                  price=i.product.price, image=i.product.image) for i in items])
-                    Product.objects.filter(pk__in=[i.product_id for i in items]).update(is_sold=True)
-                    orders.append(order)
-                CartItem.objects.filter(user=request.user).delete()
+            orders = _create_orders(request.user, groups, address, couriers, cost, payment)
             _clear_checkout_shipping_session(request)
             messages.success(request, 'Pembayaran diterima. Terima kasih sudah memilih preloved!')
             if len(orders) == 1:
@@ -747,6 +771,25 @@ def orders(request):
     })
 
 
+SELLER_NEXT_LABEL = {'dibayar': 'Tandai dikemas', 'dikemas': 'Tandai dikirim', 'dikirim': 'Tandai tiba'}
+
+
+def apply_order_action(order, user, action):
+    """Penjual memajukan status (kemas -> kirim -> tiba); pembeli menandai pesanan diterima (tiba -> selesai).
+    Dipakai halaman web dan API aplikasi. Mengembalikan True kalau status berubah."""
+    keys = [key for key, _ in Order.STATUS_CHOICES]
+    if action == 'advance' and order.seller == user and order.status in SELLER_NEXT_LABEL:
+        order.set_status(keys[order.status_index + 1])
+        if order.status == 'dikirim':
+            order.tracking_number = 'JNE' + get_random_string(10, '0123456789')
+    elif action == 'confirm' and order.buyer == user and order.status == 'tiba':
+        order.set_status('selesai')
+    else:
+        return False
+    order.save()
+    return True
+
+
 @login_required
 def order_detail(request, pk):
     order = get_object_or_404(Order.objects.select_related('buyer', 'seller'), pk=pk)
@@ -755,21 +798,10 @@ def order_detail(request, pk):
         return redirect('marketplace:orders')
 
     if request.method == 'POST':
-        action = request.POST.get('action')
-        keys = [key for key, _ in Order.STATUS_CHOICES]
-        if action == 'advance' and is_seller and order.status in ('dibayar', 'dikemas', 'dikirim'):
-            order.set_status(keys[order.status_index + 1])
-            if order.status == 'dikirim':
-                order.tracking_number = 'JNE' + get_random_string(10, '0123456789')
-            order.save()
-        elif action == 'confirm' and is_buyer and order.status == 'tiba':
-            order.set_status('selesai')
-            order.save()
+        apply_order_action(order, request.user, request.POST.get('action'))
         return redirect('marketplace:order_detail', pk=pk)
 
-    next_label = None
-    if is_seller and order.status in ('dibayar', 'dikemas', 'dikirim'):
-        next_label = {'dibayar': 'Tandai dikemas', 'dikemas': 'Tandai dikirim', 'dikirim': 'Tandai tiba'}[order.status]
+    next_label = SELLER_NEXT_LABEL.get(order.status) if is_seller else None
     title, emphasis = Order.STATUS_TITLE[order.status]
     return render(request, 'marketplace/order_detail.html', {
         'order': order, 'steps': order.steps(), 'is_buyer': is_buyer, 'next_label': next_label,
