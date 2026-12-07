@@ -219,7 +219,8 @@ def _save_product(request, form):
     """Simpan barang + foto upload. Tombol "Simpan draf" menyimpan tanpa menayangkan."""
     product = form.save(commit=False)
     product.seller = request.user
-    product.is_draft = request.POST.get('action') == 'draft'
+    data = getattr(request, 'data', request.POST)
+    product.is_draft = data.get('action') == 'draft' if hasattr(data, 'get') else False
     if photos := form.cleaned_data['photos']:  # foto baru menggantikan semua foto lama
         paths = [PHOTOS.url(PHOTOS.save(f'{get_random_string(16)}{PHOTO_TYPES[Path(f.name).suffix.lower()]}', f)) for f in photos]
         product.image = paths[0]
@@ -299,7 +300,7 @@ def _is_ajax(request):
 
 
 def _cart_count(user):
-    return CartItem.objects.filter(user=user, product__is_sold=False).count()
+    return CartItem.objects.filter(user=user, product__is_sold=False, product__is_draft=False).count()
 
 
 @login_required
@@ -364,7 +365,7 @@ def products_api(request):
 
 def _cart_groups(user):
     """Isi keranjang yang masih tersedia, dikelompokkan per penjual."""
-    items = (CartItem.objects.filter(user=user, product__is_sold=False)
+    items = (CartItem.objects.filter(user=user, product__is_sold=False, product__is_draft=False)
              .select_related('product__seller').order_by('product__seller_id', '-added_at'))
     return [(seller, list(group)) for seller, group in groupby(items, key=lambda i: i.product.seller)]
 

@@ -474,6 +474,30 @@ class MarketplaceApiTest(TestCase):
         r = self.client.delete(reverse('marketplace:api_cart_item', args=[self.p1.pk]))
         self.assertEqual(r.json()['count'], 0)
 
+    def test_cart_rejects_invalid_product_id(self):
+        self.client.login(username='ira', password='x')
+        url = reverse('marketplace:api_cart')
+        for bad in ('abc', '', None, True):
+            r = self.client.post(url, {'product': bad}, content_type='application/json')
+            self.assertEqual(r.status_code, 400)
+        r = self.client.post(url, {'product': 999999}, content_type='application/json')
+        self.assertEqual(r.status_code, 404)
+
+    def test_drafted_product_excluded_from_cart_and_checkout(self):
+        self.client.login(username='ira', password='x')
+        self.client.post(reverse('marketplace:api_cart'), {'product': self.p1.pk}, content_type='application/json')
+        self.assertEqual(self.client.get(reverse('marketplace:api_cart')).json()['count'], 1)
+        Product.objects.filter(pk=self.p1.pk).update(is_draft=True)
+        self.assertEqual(self.client.get(reverse('marketplace:api_cart')).json()['count'], 0)
+        self.assertEqual(self.client.get(reverse('marketplace:cart_count_api')).json()['cart_count'], 0)
+        self.assertEqual(self.client.get(reverse('marketplace:api_checkout')).status_code, 400)
+        r = self.client.post(reverse('marketplace:api_checkout'), {
+            'recipient': 'Ira', 'phone': '0812', 'address': 'Jl. Margonda 1', 'city': 'Depok',
+            f'courier_{self.seller.pk}': 'reguler', 'payment': 'transfer',
+        }, content_type='application/json')
+        self.assertEqual(r.status_code, 400)
+        self.assertFalse(Order.objects.exists())
+
     def test_cannot_buy_own_product(self):
         self.client.login(username='nadia', password='x')
         r = self.client.post(reverse('marketplace:api_cart'), {'product': self.p1.pk}, content_type='application/json')
@@ -513,8 +537,13 @@ class MarketplaceApiTest(TestCase):
         address = {'recipient': 'Ira', 'phone': '0812', 'address': 'Jl. Margonda 1', 'city': 'Depok'}
         r = self.client.post(url, {**address, 'payment': 'transfer'})
         self.assertEqual(r.status_code, 400)  # kurir belum dipilih
+        self.assertEqual(UserAddress.objects.filter(user=self.buyer).count(), 0)  # gagal validasi tidak menyimpan alamat
+        r = self.client.post(url, {**address, f'courier_{seller}': 'kilat'})
+        self.assertEqual(r.status_code, 400)  # metode pembayaran belum dipilih
+        self.assertEqual(UserAddress.objects.filter(user=self.buyer).count(), 0)
         r = self.client.post(url, {**address, f'courier_{seller}': 'kilat', 'payment': 'transfer'})
         self.assertEqual(r.status_code, 201)
+        self.assertEqual(UserAddress.objects.filter(user=self.buyer).count(), 1)
         order = Order.objects.get(pk=r.json()['orders'][0])
         self.assertEqual((order.buyer, order.courier, order.city), (self.buyer, 'kilat', 'Depok'))
         self.p1.refresh_from_db()
@@ -523,6 +552,23 @@ class MarketplaceApiTest(TestCase):
         # alamat baru tersimpan ke profil, jadi checkout berikutnya bisa langsung memilihnya
         CartItem.objects.create(user=self.buyer, product=self.p2)
         self.assertEqual(self.client.get(url).json()['address']['city'], 'Depok')
+
+    def test_checkout_json_null_fields_do_not_become_string_none(self):
+        self.client.login(username='ira', password='x')
+        CartItem.objects.create(user=self.buyer, product=self.p1)
+        url, seller = reverse('marketplace:api_checkout'), self.seller.pk
+        base = {'address_id': None, 'recipient': 'Ira', 'phone': None, 'address': 'Jl. Margonda 1',
+                'city': 'Depok', 'postal_code': None, f'courier_{seller}': 'reguler', 'payment': 'transfer'}
+        r = self.client.post(url, base, content_type='application/json')
+        self.assertEqual(r.status_code, 400)  # phone null tidak dianggap "None"
+        self.assertEqual(UserAddress.objects.filter(user=self.buyer).count(), 0)
+
+        r = self.client.post(url, {**base, 'phone': '0812'}, content_type='application/json')
+        self.assertEqual(r.status_code, 201)  # address_id null tidak dianggap "None"
+        order = Order.objects.get(pk=r.json()['orders'][0])
+        self.assertEqual(order.postal_code, '')
+        saved = UserAddress.objects.get(user=self.buyer)
+        self.assertEqual(saved.postal_code, '')
 
 class SeedMarketplaceTest(TestCase):
     """python manage.py seed_marketplace: ~100 barang contoh, semua fotonya ada, aman dijalankan ulang."""
@@ -583,6 +629,16 @@ class SellerApiTest(TestCase):
         # ubah tanpa foto baru: foto lama tetap; "draft" menyembunyikan dari katalog
         r = self.client.post(reverse('marketplace:api_my_product', args=[pk]), {**fields, 'price': 120000, 'action': 'draft'})
         self.assertEqual((r.status_code, r.json()['price'], r.json()['is_draft']), (200, 120000, True))
+        # ubah lewat JSON (mis. postJson Flutter tanpa foto baru) juga didukung, termasuk action draft/tayang
+        r = self.client.post(reverse('marketplace:api_my_product', args=[pk]),
+                             {**fields, 'price': 115000}, content_type='application/json')
+        self.assertEqual((r.status_code, r.json()['price'], r.json()['is_draft']), (200, 115000, False))
+        r = self.client.post(reverse('marketplace:api_my_product', args=[pk]),
+                             {**fields, 'price': 110000, 'action': 'draft'}, content_type='application/json')
+        self.assertEqual((r.status_code, r.json()['price'], r.json()['is_draft']), (200, 110000, True))
+        r = self.client.post(reverse('marketplace:api_my_product', args=[pk]),
+                             '[]', content_type='application/json')
+        self.assertEqual(r.status_code, 400)
         # orang lain tidak bisa mengubah atau menghapus
         self.client.login(username='ira', password='x')
         self.assertEqual(self.client.delete(reverse('marketplace:api_my_product', args=[pk])).status_code, 404)

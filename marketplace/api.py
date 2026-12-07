@@ -1,6 +1,9 @@
 # API Modul Marketplace & Transaksi untuk aplikasi Flutter, dibuat dengan Django REST Framework.
 # Disambungkan di marketplace/urls.py dengan awalan "api/" -> /marketplace/api/...
 # Filter katalog dan isi keranjang memakai fungsi yang sama dengan halaman web (views.py).
+from collections.abc import Mapping
+
+from django.db import transaction
 from django.shortcuts import get_object_or_404
 from rest_framework import permissions, serializers, status
 from rest_framework.authentication import SessionAuthentication
@@ -167,7 +170,14 @@ def _cart_response(request):
 @permission_classes([IsPersonal])
 def cart_api(request):
     if request.method == 'POST':
-        product = get_object_or_404(Product.objects.available(), pk=request.data.get('product'))
+        raw_id = request.data.get('product')
+        if isinstance(raw_id, bool):
+            return Response({'detail': 'ID barang tidak valid.'}, status=status.HTTP_400_BAD_REQUEST)
+        try:
+            product_id = int(raw_id)
+        except (TypeError, ValueError):
+            return Response({'detail': 'ID barang tidak valid.'}, status=status.HTTP_400_BAD_REQUEST)
+        product = get_object_or_404(Product.objects.available(), pk=product_id)
         if product.seller == request.user:
             return Response({'detail': 'Ini barangmu sendiri.'}, status=status.HTTP_400_BAD_REQUEST)
         CartItem.objects.get_or_create(user=request.user, product=product)
@@ -188,26 +198,31 @@ def cart_item_api(request, pk):
 # Web memakai 3 langkah dengan session; aplikasi cukup 1 layar: GET untuk pilihan, POST untuk membayar.
 # Ongkir dan pembuatan pesanan memakai fungsi yang sama dengan web (views._shipping_details, _create_orders).
 
+def _clean_text(data, key):
+    val = data.get(key)
+    return '' if val is None else str(val).strip()
+
+
 def _checkout_address(request, profile, addresses):
-    """Alamat terpilih: address_id dari profil, atau alamat baru (disimpan ke profil seperti di web)."""
+    """Alamat terpilih: address_id dari profil, atau alamat baru (baru disimpan saat checkout valid)."""
     data = request.data if request.method == 'POST' else request.GET
-    addr_id = str(data.get('address_id', '')).strip()
+    addr_id = _clean_text(data, 'address_id')
     if addr_id:
         addr = next((a for a in addresses if str(a.pk) == addr_id), None)
-        return _address_to_checkout_dict(addr, request.user, profile) if addr else None
-    if request.method == 'POST' and data.get('address'):
-        fields = {f: str(data.get(f, '')).strip() for f in (*ADDRESS_FIELDS, 'postal_code')}
+        return (_address_to_checkout_dict(addr, request.user, profile), None) if addr else (None, None)
+    if request.method == 'POST' and _clean_text(data, 'address'):
+        fields = {f: _clean_text(data, f) for f in (*ADDRESS_FIELDS, 'postal_code')}
         if not all(fields[f] for f in ADDRESS_FIELDS):
-            return None
-        addr = UserAddress.objects.create(
+            return None, None
+        addr = UserAddress(
             user=request.user, recipient_name=fields['recipient'], phone_number=fields['phone'],
             address=fields['address'], city=fields['city'], postal_code=fields['postal_code'], is_primary=not addresses)
-        return _address_to_checkout_dict(addr, request.user, profile)
-    if data.get('city'):
+        return _address_to_checkout_dict(addr, request.user, profile), addr
+    if city := _clean_text(data, 'city'):
         # alamat baru yang belum disimpan: cukup kota & kode pos supaya ongkir yang tampil = ongkir saat bayar
-        return {'address_id': None, 'city': str(data['city']).strip(), 'postal_code': str(data.get('postal_code', '')).strip()}
-    primary =next((a for a in addresses if a.is_primary), addresses[0] if addresses else None)
-    return _address_to_checkout_dict(primary, request.user, profile) if primary else None
+        return {'address_id': None, 'city': city, 'postal_code': _clean_text(data, 'postal_code')}, None
+    primary = next((a for a in addresses if a.is_primary), addresses[0] if addresses else None)
+    return (_address_to_checkout_dict(primary, request.user, profile), None) if primary else (None, None)
 
 
 # GET  /marketplace/api/checkout/?address_id=  -> alamat, kurir+ongkir per penjual, metode bayar
@@ -221,23 +236,29 @@ def checkout_api(request):
     if not groups:
         return Response({'detail': 'Keranjangmu kosong.'}, status=status.HTTP_400_BAD_REQUEST)
     profile, addresses = _user_saved_addresses(request.user)
-    address = _checkout_address(request, profile, addresses)
-    if request.method == 'POST' and not (address and all(address.get(f) for f in ADDRESS_FIELDS)):
-        return Response({'detail': 'Lengkapi alamat pengiriman: nama, nomor HP, alamat, dan kota.'},
-                        status=status.HTTP_400_BAD_REQUEST)
-    details, _ = _shipping_details(groups, address) if address else ({}, {})
-    costs = {str(s.pk): details.get(str(s.pk), {}).get('costs', Order.COURIER_COST) for s, _ in groups}
-
+    address, new_addr = _checkout_address(request, profile, addresses)
     if request.method == 'POST':
+        if not (address and all(address.get(f) for f in ADDRESS_FIELDS)):
+            return Response({'detail': 'Lengkapi alamat pengiriman: nama, nomor HP, alamat, dan kota.'},
+                            status=status.HTTP_400_BAD_REQUEST)
         couriers = {str(s.pk): request.data.get(f'courier_{s.pk}') for s, _ in groups}
         if any(c not in Order.COURIER_COST for c in couriers.values()):
             return Response({'detail': 'Pilih kurir untuk setiap penjual dulu.'}, status=status.HTTP_400_BAD_REQUEST)
         payment = request.data.get('payment')
         if payment not in dict(Order.PAYMENT_CHOICES):
             return Response({'detail': 'Pilih metode pembayaran.'}, status=status.HTTP_400_BAD_REQUEST)
+        details, _ = _shipping_details(groups, address)
+        costs = {str(s.pk): details.get(str(s.pk), {}).get('costs', Order.COURIER_COST) for s, _ in groups}
         cost = {k: costs[k][v] for k, v in couriers.items()}
-        orders = _create_orders(request.user, groups, address, couriers, cost, payment)
+        with transaction.atomic():
+            if new_addr is not None:
+                new_addr.save()
+                address = _address_to_checkout_dict(new_addr, request.user, profile)
+            orders = _create_orders(request.user, groups, address, couriers, cost, payment)
         return Response({'orders': [o.pk for o in orders]}, status=status.HTTP_201_CREATED)
+
+    details, _ = _shipping_details(groups, address) if address else ({}, {})
+    costs = {str(s.pk): details.get(str(s.pk), {}).get('costs', Order.COURIER_COST) for s, _ in groups}
 
     context = {'request': request}
     labels = dict(Order.COURIER_CHOICES)
@@ -299,14 +320,16 @@ def _form_errors(form):
 
 
 # GET  /marketplace/api/jualanku/ -> barang tayang/draf/terjual, pesanan yang perlu diproses, pilihan form
-# POST /marketplace/api/jualanku/ multipart: name, category, size, condition, condition_note, price,
-#      weight_grams, city, photos (1-4 file), action ("draft" = simpan draf) -> barang baru
+# POST /marketplace/api/jualanku/ multipart (atau form/JSON): name, category, size, condition, condition_note,
+#      price, weight_grams, city, photos (1-4 file), action ("draft" = simpan draf) -> barang baru
 @api_view(['GET', 'POST'])
 @authentication_classes([CsrfExemptSessionAuthentication])
 @permission_classes([IsPersonal])
 def my_products_api(request):
     if request.method == 'POST':
-        form = ProductForm(request.POST, request.FILES)
+        if not isinstance(request.data, Mapping):
+            return Response({'detail': 'Format data tidak valid.'}, status=status.HTTP_400_BAD_REQUEST)
+        form = ProductForm(request.data, request.FILES)
         if not form.is_valid():
             return _form_errors(form)
         product = _save_product(request, form)
@@ -328,7 +351,7 @@ def my_products_api(request):
     })
 
 
-# POST   /marketplace/api/jualanku/<id>/ multipart (isian sama dengan tambah; tanpa foto = foto lama tetap)
+# POST   /marketplace/api/jualanku/<id>/ multipart/form/JSON (isian sama dengan tambah; tanpa foto = foto lama tetap)
 # DELETE /marketplace/api/jualanku/<id>/
 # Hanya pemilik dan hanya selama belum terjual (views._own_product), sama dengan web.
 @api_view(['POST', 'DELETE'])
@@ -339,7 +362,9 @@ def my_product_api(request, pk):
     if request.method == 'DELETE':
         product.delete()
         return Response(status=status.HTTP_204_NO_CONTENT)
-    form = ProductForm(request.POST, request.FILES, instance=product)
+    if not isinstance(request.data, Mapping):
+        return Response({'detail': 'Format data tidak valid.'}, status=status.HTTP_400_BAD_REQUEST)
+    form = ProductForm(request.data, request.FILES, instance=product)
     if not form.is_valid():
         return _form_errors(form)
     product = _save_product(request, form)
