@@ -1,11 +1,12 @@
-from django.db import transaction
-from django.db.models import Sum
+from collections.abc import Mapping
+
+from django.db.models import Count, Q, Sum
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework import status
 from rest_framework.authentication import SessionAuthentication
 from rest_framework.decorators import api_view, authentication_classes, permission_classes
-from rest_framework.permissions import AllowAny, IsAuthenticated
+from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
 from .models import Kategori, Kebutuhan, Penawaran
@@ -19,12 +20,18 @@ class CsrfExemptSessionAuthentication(SessionAuthentication):
         return
 
 
+def _kebutuhan_with_counts(qs):
+    return qs.select_related("lembaga", "lembaga__institution_profile").annotate(
+        tawaran_menunggu_count=Count("penawaran", filter=Q(penawaran__status=Penawaran.Status.MENUNGGU))
+    )
+
+
 # ===========================================================================
 # API KEBUTUHAN
 # ===========================================================================
 
 @api_view(["GET", "POST"])
-@authentication_classes([CsrfExemptSessionAuthentication, SessionAuthentication])
+@authentication_classes([CsrfExemptSessionAuthentication])
 @permission_classes([IsLembagaOrReadOnly])
 def api_kebutuhan_list(request):
     """
@@ -32,7 +39,7 @@ def api_kebutuhan_list(request):
     POST: Membuat kebutuhan donasi baru (Khusus Lembaga Mitra).
     """
     if request.method == "GET":
-        kebutuhan_qs = Kebutuhan.objects.aktif().select_related("lembaga")
+        kebutuhan_qs = _kebutuhan_with_counts(Kebutuhan.objects.aktif())
         kategori = request.query_params.get("kategori", "").strip()
         q = request.query_params.get("q", "").strip()
 
@@ -47,16 +54,12 @@ def api_kebutuhan_list(request):
     # POST: Lembaga membuat kebutuhan
     serializer = KebutuhanSerializer(data=request.data, context={"request": request})
     serializer.is_valid(raise_exception=True)
-    status_input = request.data.get("status", Kebutuhan.Status.AKTIF)
-    if status_input not in Kebutuhan.Status.values:
-        status_input = Kebutuhan.Status.AKTIF
-
-    serializer.save(lembaga=request.user, status=status_input)
+    serializer.save(lembaga=request.user)
     return Response(serializer.data, status=status.HTTP_201_CREATED)
 
 
 @api_view(["GET", "PUT", "PATCH", "DELETE"])
-@authentication_classes([CsrfExemptSessionAuthentication, SessionAuthentication])
+@authentication_classes([CsrfExemptSessionAuthentication])
 @permission_classes([IsLembagaOrReadOnly])
 def api_kebutuhan_detail(request, pk):
     """
@@ -96,11 +99,11 @@ def api_kebutuhan_detail(request, pk):
 
 
 @api_view(["GET"])
-@authentication_classes([CsrfExemptSessionAuthentication, SessionAuthentication])
+@authentication_classes([CsrfExemptSessionAuthentication])
 @permission_classes([IsLembagaUser])
 def api_kebutuhan_saya(request):
     """Daftar seluruh kebutuhan yang dibuat oleh lembaga yang sedang login."""
-    daftar = Kebutuhan.objects.filter(lembaga=request.user).order_by("-dibuat")
+    daftar = _kebutuhan_with_counts(Kebutuhan.objects.filter(lembaga=request.user)).order_by("-dibuat")
     serializer = KebutuhanSerializer(daftar, many=True, context={"request": request})
     return Response(serializer.data, status=status.HTTP_200_OK)
 
@@ -110,7 +113,7 @@ def api_kebutuhan_saya(request):
 # ===========================================================================
 
 @api_view(["GET", "POST"])
-@authentication_classes([CsrfExemptSessionAuthentication, SessionAuthentication])
+@authentication_classes([CsrfExemptSessionAuthentication])
 @permission_classes([IsAuthenticated])
 def api_penawaran_list(request):
     """
@@ -122,7 +125,7 @@ def api_penawaran_list(request):
             daftar = Penawaran.objects.filter(lembaga=request.user)
         else:
             daftar = Penawaran.objects.filter(donatur=request.user)
-        daftar = daftar.select_related("donatur", "lembaga", "kebutuhan").order_by("-dibuat")
+        daftar = daftar.select_related("donatur", "lembaga", "lembaga__institution_profile", "kebutuhan").order_by("-dibuat")
         serializer = PenawaranSerializer(daftar, many=True, context={"request": request})
         return Response(serializer.data, status=status.HTTP_200_OK)
 
@@ -133,14 +136,22 @@ def api_penawaran_list(request):
             status=status.HTTP_403_FORBIDDEN,
         )
 
-    kebutuhan_id = request.data.get("kebutuhan")
-    if not kebutuhan_id:
+    if not isinstance(request.data, Mapping):
+        return Response({"detail": "Format data tidak valid."}, status=status.HTTP_400_BAD_REQUEST)
+
+    raw_kebutuhan = request.data.get("kebutuhan")
+    if raw_kebutuhan in (None, "") or isinstance(raw_kebutuhan, bool):
         return Response({"detail": "Field 'kebutuhan' wajib disertakan."}, status=status.HTTP_400_BAD_REQUEST)
+    try:
+        kebutuhan_id = int(raw_kebutuhan)
+    except (TypeError, ValueError):
+        return Response({"detail": "Field 'kebutuhan' harus berupa angka valid."}, status=status.HTTP_400_BAD_REQUEST)
 
     kebutuhan = get_object_or_404(Kebutuhan.objects.aktif(), pk=kebutuhan_id)
 
     # Cegah tawaran duplikat untuk item lemari yang sama
-    lemari_id = str(request.data.get("lemari_id", "")).strip()
+    raw_lemari_id = request.data.get("lemari_id")
+    lemari_id = "" if raw_lemari_id is None else str(raw_lemari_id).strip()
     if lemari_id and Penawaran.objects.filter(
         donatur=request.user,
         lemari_id=lemari_id,
@@ -153,16 +164,18 @@ def api_penawaran_list(request):
 
     serializer = PenawaranSerializer(data=request.data, context={"request": request})
     serializer.is_valid(raise_exception=True)
-    serializer.save(donatur=request.user, lembaga=kebutuhan.lembaga, kebutuhan=kebutuhan)
+    serializer.save(donatur=request.user, lembaga=kebutuhan.lembaga, kebutuhan=kebutuhan, lemari_id=lemari_id)
     return Response(serializer.data, status=status.HTTP_201_CREATED)
 
 
 @api_view(["GET"])
-@authentication_classes([CsrfExemptSessionAuthentication, SessionAuthentication])
+@authentication_classes([CsrfExemptSessionAuthentication])
 @permission_classes([IsAuthenticated])
 def api_penawaran_detail(request, pk):
     """Melihat detail satu penawaran donasi."""
-    penawaran = get_object_or_404(Penawaran.objects.select_related("donatur", "lembaga", "kebutuhan"), pk=pk)
+    penawaran = get_object_or_404(
+        Penawaran.objects.select_related("donatur", "lembaga", "lembaga__institution_profile", "kebutuhan"), pk=pk
+    )
     if penawaran.donatur != request.user and penawaran.lembaga != request.user:
         return Response({"detail": "Akses ditolak."}, status=status.HTTP_403_FORBIDDEN)
 
@@ -171,7 +184,7 @@ def api_penawaran_detail(request, pk):
 
 
 @api_view(["POST"])
-@authentication_classes([CsrfExemptSessionAuthentication, SessionAuthentication])
+@authentication_classes([CsrfExemptSessionAuthentication])
 @permission_classes([IsDonaturUser])
 def api_penawaran_batal(request, pk):
     """Donatur membatalkan tawaran miliknya yang masih berstatus menunggu."""
@@ -190,7 +203,7 @@ def api_penawaran_batal(request, pk):
 # ===========================================================================
 
 @api_view(["POST"])
-@authentication_classes([CsrfExemptSessionAuthentication, SessionAuthentication])
+@authentication_classes([CsrfExemptSessionAuthentication])
 @permission_classes([IsLembagaUser])
 def api_penawaran_terima(request, pk):
     penawaran = get_object_or_404(Penawaran, pk=pk, lembaga=request.user)
@@ -204,7 +217,7 @@ def api_penawaran_terima(request, pk):
 
 
 @api_view(["POST"])
-@authentication_classes([CsrfExemptSessionAuthentication, SessionAuthentication])
+@authentication_classes([CsrfExemptSessionAuthentication])
 @permission_classes([IsLembagaUser])
 def api_penawaran_tolak(request, pk):
     penawaran = get_object_or_404(Penawaran, pk=pk, lembaga=request.user)
@@ -218,7 +231,7 @@ def api_penawaran_tolak(request, pk):
 
 
 @api_view(["POST"])
-@authentication_classes([CsrfExemptSessionAuthentication, SessionAuthentication])
+@authentication_classes([CsrfExemptSessionAuthentication])
 @permission_classes([IsLembagaUser])
 def api_penawaran_selesai(request, pk):
     penawaran = get_object_or_404(Penawaran, pk=pk, lembaga=request.user)
@@ -236,7 +249,7 @@ def api_penawaran_selesai(request, pk):
 # ===========================================================================
 
 @api_view(["GET"])
-@authentication_classes([CsrfExemptSessionAuthentication, SessionAuthentication])
+@authentication_classes([CsrfExemptSessionAuthentication])
 @permission_classes([IsLembagaUser])
 def api_lembaga_dashboard(request):
     sekarang = timezone.localdate()

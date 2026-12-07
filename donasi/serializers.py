@@ -1,6 +1,6 @@
 from rest_framework import serializers
 from django.utils import timezone
-from .models import Kebutuhan, Penawaran, Kondisi, Kategori
+from .models import Kebutuhan, Penawaran
 
 
 class KebutuhanSerializer(serializers.ModelSerializer):
@@ -38,9 +38,12 @@ class KebutuhanSerializer(serializers.ModelSerializer):
 
     def get_jumlah_tawaran_menunggu(self, obj):
         request = self.context.get("request")
-        if request and request.user.is_authenticated:
-            return obj.penawaran.filter(status=Penawaran.Status.MENUNGGU).count()
-        return 0
+        if not (request and request.user.is_authenticated):
+            return 0
+        annotated = getattr(obj, "tawaran_menunggu_count", None)
+        if annotated is not None:
+            return annotated
+        return obj.penawaran.filter(status=Penawaran.Status.MENUNGGU).count()
 
     def validate_tenggat(self, value):
         instance = getattr(self, "instance", None)
@@ -53,13 +56,28 @@ class KebutuhanSerializer(serializers.ModelSerializer):
 
     def validate(self, attrs):
         instance = getattr(self, "instance", None)
-        jumlah = attrs.get("jumlah", instance.jumlah if instance else 0)
+        jumlah = attrs.get("jumlah", instance.jumlah if instance else 1)
         terpenuhi = instance.terpenuhi if instance else 0
 
         if instance and jumlah < terpenuhi:
             raise serializers.ValidationError({
                 "jumlah": f"Jumlah tidak boleh kurang dari barang yang sudah terpenuhi ({terpenuhi})."
             })
+
+        requested_status = attrs.get("status")
+        if requested_status == Kebutuhan.Status.SELESAI and terpenuhi < jumlah:
+            raise serializers.ValidationError({
+                "status": "Status tidak dapat diatur ke 'selesai' sebelum seluruh jumlah terpenuhi."
+            })
+
+        if instance is None:
+            attrs["status"] = requested_status or Kebutuhan.Status.AKTIF
+        else:
+            effective_status = requested_status if requested_status is not None else instance.status
+            if effective_status != Kebutuhan.Status.DRAFT:
+                attrs["status"] = (
+                    Kebutuhan.Status.SELESAI if terpenuhi >= jumlah else Kebutuhan.Status.AKTIF
+                )
         return attrs
 
 
@@ -67,6 +85,7 @@ class PenawaranSerializer(serializers.ModelSerializer):
     donatur_username = serializers.ReadOnlyField(source="donatur.username")
     nama_lembaga = serializers.SerializerMethodField()
     kebutuhan_nama = serializers.ReadOnlyField(source="kebutuhan.nama_barang", default="")
+    lemari_id = serializers.CharField(max_length=50, required=False, allow_blank=True, allow_null=True, default="")
 
     class Meta:
         model = Penawaran
@@ -107,6 +126,9 @@ class PenawaranSerializer(serializers.ModelSerializer):
         if hasattr(obj.lembaga, "institution_profile") and obj.lembaga.institution_profile.name:
             return obj.lembaga.institution_profile.name
         return obj.lembaga.get_full_name() or obj.lembaga.username
+
+    def validate_lemari_id(self, value):
+        return "" if value is None else value.strip()
 
     def validate_tanggal_rencana(self, value):
         if value and value < timezone.localdate():

@@ -90,3 +90,104 @@ class DonasiAPITest(APITestCase):
         response = self.client.get(url)
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         self.assertEqual(response.data["nama_barang"], "Draf Rahasia")
+
+    def test_penawaran_invalid_kebutuhan_non_object_dan_lemari_null(self):
+        self.client.force_authenticate(user=self.user_donatur)
+
+        # Payload non-object ditolak 400 (bukan 500)
+        self.assertEqual(self.client.post(self.url_penawaran_list, [], format="json").status_code,
+                         status.HTTP_400_BAD_REQUEST)
+
+        # kebutuhan non-angka, kosong, null, atau boolean ditolak 400 (bukan 500)
+        for bad in ("abc", "", None, True):
+            r = self.client.post(
+                self.url_penawaran_list,
+                {"kebutuhan": bad, "nama_barang": "Baju", "jumlah": 1},
+                format="json",
+            )
+            self.assertEqual(r.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # lemari_id: null tidak berubah menjadi "None" dan bisa dipakai berkali-kali untuk donasi manual
+        payload = {
+            "kebutuhan": self.kebutuhan.pk,
+            "lemari_id": None,
+            "nama_barang": "Baju Manual 1",
+            "jumlah": 1,
+            "metode": "antar",
+            "jam": "pagi",
+        }
+        r1 = self.client.post(self.url_penawaran_list, payload, format="json")
+        self.assertEqual(r1.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(Penawaran.objects.get(pk=r1.data["id"]).lemari_id, "")
+
+        r2 = self.client.post(self.url_penawaran_list, {**payload, "nama_barang": "Baju Manual 2"}, format="json")
+        self.assertEqual(r2.status_code, status.HTTP_201_CREATED)
+
+    def test_integritas_status_kebutuhan(self):
+        self.client.force_authenticate(user=self.user_lembaga)
+
+        # Tidak boleh langsung buat kebutuhan berstatus selesai saat terpenuhi=0
+        r = self.client.post(
+            self.url_kebutuhan_list,
+            {"nama_barang": "Sepatu", "jumlah": 3, "kategori": "sepatu", "status": Kebutuhan.Status.SELESAI},
+            format="json",
+        )
+        self.assertEqual(r.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("status", r.data)
+
+        # Buat kebutuhan draf diperbolehkan
+        r = self.client.post(
+            self.url_kebutuhan_list,
+            {"nama_barang": "Sepatu", "jumlah": 3, "kategori": "sepatu", "status": Kebutuhan.Status.DRAFT},
+            format="json",
+        )
+        self.assertEqual(r.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(r.data["status"], Kebutuhan.Status.DRAFT)
+
+        # PATCH status ke selesai saat belum terpenuhi ditolak
+        self.kebutuhan.terpenuhi = 4
+        self.kebutuhan.save(update_fields=["terpenuhi"])
+        r = self.client.patch(self.url_kebutuhan_detail, {"status": Kebutuhan.Status.SELESAI}, format="json")
+        self.assertEqual(r.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("status", r.data)
+
+        # Perkecil jumlah menyamai terpenuhi -> status otomatis jadi selesai
+        r = self.client.patch(self.url_kebutuhan_detail, {"jumlah": 4}, format="json")
+        self.assertEqual(r.status_code, status.HTTP_200_OK)
+        self.assertEqual(r.data["status"], Kebutuhan.Status.SELESAI)
+
+        # Perbesar jumlah lagi di atas terpenuhi -> status otomatis kembali aktif
+        r = self.client.patch(self.url_kebutuhan_detail, {"jumlah": 8}, format="json")
+        self.assertEqual(r.status_code, status.HTTP_200_OK)
+        self.assertEqual(r.data["status"], Kebutuhan.Status.AKTIF)
+
+    def test_kebutuhan_list_dan_saya_tanpa_n_plus_1(self):
+        for i in range(4):
+            k = Kebutuhan.objects.create(
+                lembaga=self.user_lembaga,
+                nama_barang=f"Barang {i}",
+                kategori="atasan",
+                jumlah=5,
+                status=Kebutuhan.Status.AKTIF,
+            )
+            Penawaran.objects.create(
+                donatur=self.user_donatur,
+                lembaga=self.user_lembaga,
+                kebutuhan=k,
+                nama_barang=f"Tawaran {i}",
+                jumlah=1,
+            )
+
+        self.client.force_authenticate(user=self.user_lembaga)
+        with self.assertNumQueries(1):
+            r = self.client.get(self.url_kebutuhan_list)
+        self.assertEqual(r.status_code, status.HTTP_200_OK)
+        counts = {row["nama_barang"]: row["jumlah_tawaran_menunggu"] for row in r.data}
+        self.assertEqual(counts["Barang 0"], 1)
+        self.assertEqual(counts["Pakaian Bayi"], 0)
+
+        url_saya = reverse("donasi:donasi_api:kebutuhan_saya")
+        with self.assertNumQueries(1):
+            r_saya = self.client.get(url_saya)
+        self.assertEqual(r_saya.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(r_saya.data), 5)
