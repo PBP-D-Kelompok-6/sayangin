@@ -66,6 +66,9 @@ def api_kebutuhan_detail(request, pk):
     """
     kebutuhan = get_object_or_404(Kebutuhan, pk=pk)
 
+    if kebutuhan.status == Kebutuhan.Status.DRAFT and kebutuhan.lembaga != request.user:
+        return Response({"detail": "Kebutuhan tidak ditemukan."}, status=status.HTTP_404_NOT_FOUND)
+
     if request.method == "GET":
         serializer = KebutuhanSerializer(kebutuhan, context={"request": request})
         return Response(serializer.data, status=status.HTTP_200_OK)

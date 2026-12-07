@@ -58,3 +58,35 @@ class DonasiAPITest(APITestCase):
         }
         response = self.client.post(self.url_penawaran_list, payload, format="json")
         self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+
+    def test_kebutuhan_draft_hanya_terlihat_lembaga_pemilik(self):
+        draft = Kebutuhan.objects.create(
+            lembaga=self.user_lembaga,
+            nama_barang="Draf Rahasia",
+            kategori="atasan",
+            jumlah=5,
+            status=Kebutuhan.Status.DRAFT,
+        )
+        url = reverse("donasi:donasi_api:kebutuhan_detail", args=[draft.pk])
+
+        # Tamu tidak bisa melihat draf
+        self.assertEqual(self.client.get(url).status_code, status.HTTP_404_NOT_FOUND)
+
+        # Donatur tidak bisa melihat draf
+        self.client.force_authenticate(user=self.user_donatur)
+        self.assertEqual(self.client.get(url).status_code, status.HTTP_404_NOT_FOUND)
+
+        # Lembaga lain tidak bisa melihat atau mengubah draf
+        lembaga_lain = User.objects.create_user(username="lembaga_lain", password="password123")
+        lembaga_lain.profile.role = "LEMBAGA"
+        lembaga_lain.profile.save()
+        self.client.force_authenticate(user=lembaga_lain)
+        self.assertEqual(self.client.get(url).status_code, status.HTTP_404_NOT_FOUND)
+        self.assertEqual(self.client.patch(url, {"nama_barang": "Ubah"}, format="json").status_code,
+                         status.HTTP_404_NOT_FOUND)
+
+        # Lembaga pemilik tetap bisa melihat draf miliknya
+        self.client.force_authenticate(user=self.user_lembaga)
+        response = self.client.get(url)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["nama_barang"], "Draf Rahasia")
