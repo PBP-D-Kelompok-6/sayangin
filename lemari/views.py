@@ -1,4 +1,5 @@
 from django.http import FileResponse, Http404
+from django.db import transaction
 from django.db.models import Case, IntegerField, When
 from django.contrib import messages
 from django.shortcuts import get_object_or_404, redirect, render
@@ -39,6 +40,7 @@ def _tayangkan_di_marketplace(listing, uploaded, source_item):
     # "Alamat utama · Jakarta Selatan" -> "Jakarta Selatan"
     product.city = listing.shipped_from.split("·")[-1].strip()[:60]
     product.weight_grams = listing.weight
+    product.is_draft = False
     if source_item:
         product.used_duration = source_item.last_used[:30]
 
@@ -379,25 +381,26 @@ def nilai_awal_iklan(user, listing, source_item):
 
 def simpan_iklan(user, listing, source_item, values, photos):
     """Simpan iklan (baru atau ubah) lalu tayangkan di Marketplace. Mengembalikan iklannya."""
-    if listing is None:
-        listing = SaleListing()
-    for field, value in values.items():
-        setattr(listing, field, value)
-    listing.status = SaleListing.PUBLISHED
-    listing.source_item = source_item
-    if user.is_authenticated:
-        listing.owner = user
-    listing.save()
-    for image in photos:
-        ListingPhoto.objects.create(listing=listing, image=image)
-    if (
-        source_item
-        and source_item.photo
-        and not photos
-        and not listing.photos.exists()
-    ):
-        ListingPhoto.objects.create(listing=listing, image=source_item.photo.name)
-    _tayangkan_di_marketplace(listing, photos, source_item)
+    with transaction.atomic():
+        if listing is None:
+            listing = SaleListing()
+        for field, value in values.items():
+            setattr(listing, field, value)
+        listing.status = SaleListing.PUBLISHED
+        listing.source_item = source_item
+        if user.is_authenticated:
+            listing.owner = user
+        listing.save()
+        for image in photos:
+            ListingPhoto.objects.create(listing=listing, image=image)
+        if (
+            source_item
+            and source_item.photo
+            and not photos
+            and not listing.photos.exists()
+        ):
+            ListingPhoto.objects.create(listing=listing, image=source_item.photo.name)
+        _tayangkan_di_marketplace(listing, photos, source_item)
     return listing
 
 

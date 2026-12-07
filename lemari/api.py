@@ -1,19 +1,28 @@
 # API Lemari Digital untuk aplikasi Flutter, dibuat dengan Django REST Framework
 # Disambungkan di lemari/urls.py dengan awalan "api/" -> /lemari/api/...
 # Aturan (urutan, filter tab, status dijual/didonasikan, validasi) sama dengan halaman web di views.py
+from collections.abc import Mapping
 from pathlib import Path
 
 from django.urls import reverse
 from rest_framework import serializers, viewsets
+from rest_framework.authentication import SessionAuthentication
 from rest_framework.decorators import action, api_view, authentication_classes, permission_classes
 from rest_framework.response import Response
 
-from impact.api import CsrfExemptSessionAuthentication, IsPersonal
 from lemari.models import WardrobeItem
 from lemari.views import (_status_barang, iklan_aktif, nilai_awal_iklan, simpan_iklan, urutkan_barang,
                           validasi_iklan)
+from main.permissions import IsPersonal
 from marketplace.forms import MAX_PHOTO_MB, MAX_PHOTOS, PHOTO_TYPES
 from sayangin.pilihan import KATEGORI, KONDISI, UKURAN
+
+
+class CsrfExemptSessionAuthentication(SessionAuthentication):
+    """Login Flutter memakai session cookie (pbp_django_auth) tanpa token CSRF HTML."""
+
+    def enforce_csrf(self, request):
+        return
 
 # Kunci error dari validasi_iklan (dipakai template web) -> nama field di API
 FIELD_IKLAN = {"judul": "title", "kategori": "category", "ukuran": "size", "kondisi": "condition",
@@ -92,12 +101,23 @@ class WardrobeItemViewSet(viewsets.ModelViewSet):
     authentication_classes = [CsrfExemptSessionAuthentication]
     permission_classes = [IsPersonal]
 
+    def _get_status(self):
+        if not hasattr(self, "_cached_status"):
+            self._cached_status = _status_barang(self.request.user)
+        return self._cached_status
+
+    def get_serializer_context(self):
+        context = super().get_serializer_context()
+        if hasattr(self, "_cached_status"):
+            context["status"] = self._cached_status
+        return context
+
     def get_queryset(self):
         rows = WardrobeItem.objects.filter(owner=self.request.user)  # milik orang lain tidak ikut -> 404
         if self.action == "list":
             tab = self.request.GET.get("tab", "")
             if tab in ("dijual", "didonasikan"):
-                status = _status_barang(self.request.user)
+                status = self._get_status()
                 rows = rows.filter(pk__in=[pk for pk, s in status.items() if s["jenis"] == tab])
             _, rows = urutkan_barang(rows, self.request.GET.get("sort", "listed"))
         return rows
@@ -137,8 +157,12 @@ class WardrobeItemViewSet(viewsets.ModelViewSet):
         if blocked:
             return Response({"detail": blocked}, status=400)
 
+        if not isinstance(request.data, Mapping):
+            return Response({"detail": "Format data tidak valid."}, status=400)
+
         def text(name):
-            return str(request.data.get(name, "")).strip()
+            val = request.data.get(name)
+            return "" if val is None else str(val).strip()
 
         def integer(name):  # "120.000" atau "120,000" -> 120000 (sama dengan form web)
             value = text(name).replace(".", "").replace(",", "")

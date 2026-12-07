@@ -119,6 +119,20 @@ class LemariApiTest(APITestCase):
         self.assertIn({"value": "atasan", "label": "Atasan"}, data["pilihan"]["kategori"])
         self.assertIn("M", data["pilihan"]["ukuran"])
 
+    def test_tab_dijual_hanya_hitung_status_sekali(self):
+        from lemari import api as lemari_api
+
+        item = self.make_item(name="Jaket")
+        product = Product.objects.create(seller=self.user, name="Jaket", price=50000, category="atasan",
+                                         condition="terawat", city="Depok", image="img/logo.svg")
+        SaleListing.objects.create(owner=self.user, source_item=item, product=product, title="Jaket",
+                                   category="atasan", size="M", condition="terawat", price=50000, weight=500)
+        with patch("lemari.api._status_barang", wraps=lemari_api._status_barang) as spy:
+            data = self.client.get(reverse("lemari:api_barang-list"), {"tab": "dijual"}).json()
+        self.assertEqual([row["name"] for row in data], ["Jaket"])
+        self.assertEqual(data[0]["status"], {"jenis": "dijual", "label": "Dijual"})
+        self.assertEqual(spy.call_count, 1)
+
 
 # Jual barang dari Lemari lewat API (/lemari/api/barang/<id>/jual/), sama dengan halaman /lemari/jual/
 class LemariJualApiTest(APITestCase):
@@ -129,6 +143,10 @@ class LemariJualApiTest(APITestCase):
                                FileSystemStorage(location=tmp.name, base_url="/marketplace/foto/"))
         storage.start()
         self.addCleanup(storage.stop)
+        media = override_settings(MEDIA_ROOT=tmp.name)
+        media.enable()
+        self.addCleanup(media.disable)
+        self.media_dir = tmp.name
         self.user = make_user("daffa")
         self.client = APIClient(enforce_csrf_checks=True)
         self.client.force_login(self.user)
@@ -163,11 +181,20 @@ class LemariJualApiTest(APITestCase):
     def test_jual_lagi_mengubah_iklan(self):
         first = self.client.post(self.url, self.data(), format="json").json()
         self.assertEqual(self.client.get(self.url).json()["listing_id"], first["listing_id"])
+        # kalau produk sempat diubah jadi draf di Marketplace, jual ulang dari Lemari menayangkannya lagi
+        Product.objects.filter(pk=first["product_id"]).update(is_draft=True)
         response = self.client.post(self.url, self.data(price="99000"), format="json")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["product_id"], first["product_id"])
         self.assertEqual(SaleListing.objects.filter(source_item=self.item).count(), 1)
-        self.assertEqual(Product.objects.get(pk=first["product_id"]).price, 99000)
+        product = Product.objects.get(pk=first["product_id"])
+        self.assertEqual((product.price, product.is_draft), (99000, False))
+
+    def test_simpan_iklan_atomic_jika_marketplace_gagal(self):
+        with patch("lemari.views._tayangkan_di_marketplace", side_effect=RuntimeError("disk error")):
+            with self.assertRaises(RuntimeError):
+                self.client.post(self.url, self.data(), format="json")
+        self.assertFalse(SaleListing.objects.exists())
 
     def test_validasi_sama_dengan_web(self):
         response = self.client.post(self.url, self.data(title="", size="XXXL", condition="", price="500", weight="0"),
@@ -177,6 +204,22 @@ class LemariJualApiTest(APITestCase):
         self.assertEqual(response.json()["price"], ["Isi harga minimal Rp1.000."])
         self.assertFalse(Product.objects.exists())
 
+    def test_json_null_dan_non_object(self):
+        response = self.client.post(self.url, [], format="json")
+        self.assertEqual(response.status_code, 400)
+
+        response = self.client.post(self.url, self.data(title=None, condition_notes=None, shipped_from=None),
+                                    format="json")
+        self.assertEqual(response.status_code, 400)  # title null tidak dianggap "None"
+        self.assertIn("title", response.json())
+        self.assertFalse(Product.objects.exists())
+
+        response = self.client.post(self.url, self.data(condition_notes=None, shipped_from=None), format="json")
+        self.assertEqual(response.status_code, 201)
+        product = Product.objects.get(pk=response.json()["product_id"])
+        self.assertEqual(product.condition_note, "")
+        self.assertEqual(product.city, "Depok")
+
     def test_foto_iklan(self):
         photos = [SimpleUploadedFile(f"foto{i}.jpg", b"img", content_type="image/jpeg") for i in range(2)]
         response = self.client.post(self.url, {**self.data(), "photos": photos}, format="multipart")
@@ -184,6 +227,8 @@ class LemariJualApiTest(APITestCase):
         product = Product.objects.get(pk=response.json()["product_id"])
         self.assertTrue(product.image.startswith("/marketplace/foto/"))
         self.assertEqual(product.extra_photos.count(), 1)
+        listing = SaleListing.objects.get(pk=response.json()["listing_id"])
+        self.assertTrue(listing.photos.first().image.path.startswith(self.media_dir))
 
         bad = SimpleUploadedFile("x.exe", b"MZ", content_type="application/octet-stream")
         response = self.client.post(self.url, {**self.data(), "photos": [bad]}, format="multipart")
