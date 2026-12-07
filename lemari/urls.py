@@ -1,5 +1,7 @@
 from django.urls import path
-from . import views
+from rest_framework.routers import SimpleRouter
+
+from . import api, views
 
 app_name = "lemari"
 
@@ -14,4 +16,10 @@ urlpatterns = [
     path("pengingat/<int:item_id>/toggle/", views.toggle_reminder, name="toggle_reminder"),
     path("jual/", views.jual, name="jual"),
     path("jual/sukses/<int:listing_id>/", views.jual_sukses, name="jual_sukses"),
+    path("api/ringkasan/", api.ringkasan_api, name="api_ringkasan"),  # API ringkasan untuk Flutter
 ]
+
+# API CRUD barang lemari untuk Flutter: api/barang/ dan api/barang/<id>/
+router = SimpleRouter()
+router.register("api/barang", api.WardrobeItemViewSet, basename="api_barang")
+urlpatterns += router.urls

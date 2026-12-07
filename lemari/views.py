@@ -1,4 +1,5 @@
 from django.http import FileResponse, Http404
+from django.db import transaction
 from django.db.models import Case, IntegerField, When
 from django.contrib import messages
 from django.shortcuts import get_object_or_404, redirect, render
@@ -39,6 +40,7 @@ def _tayangkan_di_marketplace(listing, uploaded, source_item):
     # "Alamat utama · Jakarta Selatan" -> "Jakarta Selatan"
     product.city = listing.shipped_from.split("·")[-1].strip()[:60]
     product.weight_grams = listing.weight
+    product.is_draft = False
     if source_item:
         product.used_duration = source_item.last_used[:30]
 
@@ -88,6 +90,24 @@ def _status_barang(user):
     return status
 
 
+def urutkan_barang(items, sort):
+    """Urutan daftar Lemari (dipakai halaman web dan API). Mengembalikan (sort, queryset)."""
+    usage_order = Case(
+        When(last_used="Lebih dari 6 bulan", then=0),
+        When(last_used="3–6 bulan lalu", then=1),
+        When(last_used="1–3 bulan lalu", then=2),
+        When(last_used="Kurang dari 1 bulan", then=3),
+        When(last_used="Belum pernah dipakai", then=4),
+        default=5,
+        output_field=IntegerField(),
+    )
+    if sort == "usage":
+        return sort, items.annotate(usage_rank=usage_order).order_by("usage_rank", "name")
+    if sort == "category":
+        return sort, items.order_by("category", "name")
+    return "listed", items.order_by("-created_at")
+
+
 @login_required(login_url="/login/")
 def _listing_values(request):
     def integer(name):
@@ -124,25 +144,7 @@ def index(request):
         wardrobe_items = wardrobe_items.filter(pk__in=[pk for pk, s in status.items() if s["jenis"] == tab])
     else:
         tab = ""
-    sort = request.GET.get("sort", "listed")
-    usage_order = Case(
-        When(last_used="Lebih dari 6 bulan", then=0),
-        When(last_used="3–6 bulan lalu", then=1),
-        When(last_used="1–3 bulan lalu", then=2),
-        When(last_used="Kurang dari 1 bulan", then=3),
-        When(last_used="Belum pernah dipakai", then=4),
-        default=5,
-        output_field=IntegerField(),
-    )
-    if sort == "usage":
-        wardrobe_items = wardrobe_items.annotate(usage_rank=usage_order).order_by(
-            "usage_rank", "name"
-        )
-    elif sort == "category":
-        wardrobe_items = wardrobe_items.order_by("category", "name")
-    else:
-        sort = "listed"
-        wardrobe_items = wardrobe_items.order_by("-created_at")
+    sort, wardrobe_items = urutkan_barang(wardrobe_items, request.GET.get("sort", "listed"))
     wardrobe_items = list(wardrobe_items)
     for item in wardrobe_items:
         item.status = status.get(item.pk)
@@ -299,102 +301,59 @@ def toggle_reminder(request, item_id):
     return redirect("lemari:index")
 
 
-@login_required(login_url="/login/")
-def jual(request):
-    listing_id = request.POST.get("listing_id") or request.GET.get("listing")
-    listing = (
-        get_object_or_404(SaleListing, pk=listing_id, owner=request.user)
-        if listing_id
-        else None
-    )
-    source_id = (
-        request.POST.get("source_item")
-        or request.GET.get("item")
-        or (listing.source_item_id if listing else None)
-    )
-    source_item = (
-        get_object_or_404(WardrobeItem, pk=source_id, owner=request.user)
-        if source_id
-        else None
-    )
-    # Barang yang masih tayang cukup diubah iklannya, jangan sampai tayang dua kali.
-    if listing is None and source_item:
-        listing = SaleListing.objects.filter(
-            owner=request.user, source_item=source_item, product__isnull=False, product__is_sold=False
-        ).first()
-    if listing and listing.product and listing.product.is_sold:
-        messages.error(request, "Barang ini sudah terjual, iklannya tidak bisa diubah.")
-        return redirect("lemari:jual_sukses", listing_id=listing.pk)
-    if request.method == "POST":
-        values = _listing_values(request)
-        errors = {}
-        text_limits = {
-            "title": (160, "Judul"),
-            "category": (80, "Kategori"),
-            "size": (40, "Ukuran"),
-            "condition": (30, "Kondisi"),
-            "condition_notes": (2000, "Catatan kondisi"),
-            "shipped_from": (120, "Alamat pengiriman"),
-        }
-        for field, (limit, label) in text_limits.items():
-            if values[field]:
-                message = _length_error(values[field], limit, label)
-                if message:
-                    errors[field] = message
-        if not values["title"]:
-            errors["judul"] = "Isi judul barang."
-        if values["category"] not in dict(KATEGORI):
-            errors["kategori"] = "Pilih kategori."
-        if values["size"] not in UKURAN:
-            errors["ukuran"] = "Pilih ukuran."
-        if values["condition"] not in dict(KONDISI):
-            errors["kondisi"] = (
-                "Pilih kondisi supaya pembeli tahu apa yang mereka dapat."
-            )
-        if not values["price"] or values["price"] < 1000:
-            errors["harga"] = "Isi harga minimal Rp1.000."
-        if not values["weight"] or values["weight"] <= 0:
-            errors["berat"] = "Isi berat barang."
-        if errors:
-            return render(
-                request,
-                "lemari/jual.html",
-                {
-                    "values": values,
-                    "errors": errors,
-                    "listing": listing,
-                    "source_item": source_item,
-                },
-            )
-        if listing is None:
-            listing = SaleListing()
-        for field, value in values.items():
-            setattr(listing, field, value)
-        listing.status = SaleListing.PUBLISHED
-        listing.source_item = source_item
-        if request.user.is_authenticated:
-            listing.owner = request.user
-        listing.save()
-        for image in request.FILES.getlist("photos"):
-            ListingPhoto.objects.create(listing=listing, image=image)
-        if (
-            source_item
-            and source_item.photo
-            and not request.FILES.getlist("photos")
-            and not listing.photos.exists()
-        ):
-            ListingPhoto.objects.create(listing=listing, image=source_item.photo.name)
-        _tayangkan_di_marketplace(listing, request.FILES.getlist("photos"), source_item)
-        return redirect("lemari:jual_sukses", listing_id=listing.pk)
+# --- Iklan jual dari Lemari: dipakai halaman web (jual) dan API (lemari/api.py) ---
+
+def iklan_aktif(user, source_item):
+    """Iklan barang ini yang masih tayang (belum terjual), kalau ada."""
+    return SaleListing.objects.filter(
+        owner=user, source_item=source_item, product__isnull=False, product__is_sold=False
+    ).first()
+
+
+def validasi_iklan(values):
+    """Aturan form jual. Kunci error sama dengan template jual.html (judul, kategori, ...)."""
+    errors = {}
+    text_limits = {
+        "title": (160, "Judul"),
+        "category": (80, "Kategori"),
+        "size": (40, "Ukuran"),
+        "condition": (30, "Kondisi"),
+        "condition_notes": (2000, "Catatan kondisi"),
+        "shipped_from": (120, "Alamat pengiriman"),
+    }
+    for field, (limit, label) in text_limits.items():
+        if values[field]:
+            message = _length_error(values[field], limit, label)
+            if message:
+                errors[field] = message
+    if not values["title"]:
+        errors["judul"] = "Isi judul barang."
+    if values["category"] not in dict(KATEGORI):
+        errors["kategori"] = "Pilih kategori."
+    if values["size"] not in UKURAN:
+        errors["ukuran"] = "Pilih ukuran."
+    if values["condition"] not in dict(KONDISI):
+        errors["kondisi"] = (
+            "Pilih kondisi supaya pembeli tahu apa yang mereka dapat."
+        )
+    if not values["price"] or values["price"] < 1000:
+        errors["harga"] = "Isi harga minimal Rp1.000."
+    if not values["weight"] or values["weight"] <= 0:
+        errors["berat"] = "Isi berat barang."
+    return errors
+
+
+def nilai_awal_iklan(user, listing, source_item):
+    """Isian awal form jual: dari iklan lama, atau dari barang di lemari."""
     default_shipped_from = "Alamat utama · Jakarta Selatan"
-    primary_addr = UserAddress.objects.filter(user=request.user).first()
+    primary_addr = UserAddress.objects.filter(user=user).first()
     if primary_addr and primary_addr.city:
         default_shipped_from = f"{primary_addr.get_label_display()} · {primary_addr.city}"
     else:
-        profile = UserProfile.objects.filter(user=request.user).first()
+        profile = UserProfile.objects.filter(user=user).first()
         if profile and profile.city:
             default_shipped_from = f"{profile.get_address_label_display()} · {profile.city}"
-    values = {
+    return {
         "title": (
             listing.title
             if listing
@@ -418,6 +377,74 @@ def jual(request):
             listing.shipped_from if listing else default_shipped_from
         ),
     }
+
+
+def simpan_iklan(user, listing, source_item, values, photos):
+    """Simpan iklan (baru atau ubah) lalu tayangkan di Marketplace. Mengembalikan iklannya."""
+    with transaction.atomic():
+        if listing is None:
+            listing = SaleListing()
+        for field, value in values.items():
+            setattr(listing, field, value)
+        listing.status = SaleListing.PUBLISHED
+        listing.source_item = source_item
+        if user.is_authenticated:
+            listing.owner = user
+        listing.save()
+        for image in photos:
+            ListingPhoto.objects.create(listing=listing, image=image)
+        if (
+            source_item
+            and source_item.photo
+            and not photos
+            and not listing.photos.exists()
+        ):
+            ListingPhoto.objects.create(listing=listing, image=source_item.photo.name)
+        _tayangkan_di_marketplace(listing, photos, source_item)
+    return listing
+
+
+@login_required(login_url="/login/")
+def jual(request):
+    listing_id = request.POST.get("listing_id") or request.GET.get("listing")
+    listing = (
+        get_object_or_404(SaleListing, pk=listing_id, owner=request.user)
+        if listing_id
+        else None
+    )
+    source_id = (
+        request.POST.get("source_item")
+        or request.GET.get("item")
+        or (listing.source_item_id if listing else None)
+    )
+    source_item = (
+        get_object_or_404(WardrobeItem, pk=source_id, owner=request.user)
+        if source_id
+        else None
+    )
+    # Barang yang masih tayang cukup diubah iklannya, jangan sampai tayang dua kali.
+    if listing is None and source_item:
+        listing = iklan_aktif(request.user, source_item)
+    if listing and listing.product and listing.product.is_sold:
+        messages.error(request, "Barang ini sudah terjual, iklannya tidak bisa diubah.")
+        return redirect("lemari:jual_sukses", listing_id=listing.pk)
+    if request.method == "POST":
+        values = _listing_values(request)
+        errors = validasi_iklan(values)
+        if errors:
+            return render(
+                request,
+                "lemari/jual.html",
+                {
+                    "values": values,
+                    "errors": errors,
+                    "listing": listing,
+                    "source_item": source_item,
+                },
+            )
+        listing = simpan_iklan(request.user, listing, source_item, values, request.FILES.getlist("photos"))
+        return redirect("lemari:jual_sukses", listing_id=listing.pk)
+    values = nilai_awal_iklan(request.user, listing, source_item)
     return render(
         request,
         "lemari/jual.html",
