@@ -6,6 +6,7 @@
   {% include 'lemari/_site_header.html' %}
   <header class="app-bar app-bar--back only-mobile"><a class="icon-btn" href="{% url 'lemari:index' %}" aria-label="Kembali ke lemari">←</a><span class="app-bar__label">Detail barang</span><a class="text-sm" href="{% url 'lemari:tambah_barang' %}?edit={{ item.pk }}">Ubah</a><form method="post" action="{% url 'lemari:hapus_item' item.pk %}" onsubmit="return confirm('Hapus barang ini dari lemarimu?');">{% csrf_token %}<button class="icon-btn btn--danger item-detail__del" type="submit" aria-label="Hapus dari lemari">×</button></form></header>
   <main class="page__main container item-detail" id="konten">
+    {% if messages %}{% for message in messages %}<div class="toast" role="status"><span class="toast__text">{{ message }}</span></div>{% endfor %}{% endif %}
     <nav class="breadcrumb text-sm only-desktop" aria-label="Breadcrumb"><a href="{% url 'lemari:index' %}">Lemari Digital</a> / {{ item.name }}</nav>
     <div class="item-detail__grid">
       <div class="item-detail__media"><div class="item-detail__photo" role="img" aria-label="{{ item.name }}"{% if item.photo %} style="--img: url('{% url 'lemari:wardrobe_photo' item.pk %}')"{% else %} style="--img: url({% static 'img/blazer-abu.jpg' %})"{% endif %}></div></div>

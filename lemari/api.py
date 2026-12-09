@@ -4,6 +4,7 @@
 from collections.abc import Mapping
 from pathlib import Path
 
+from django.db import transaction
 from django.urls import reverse
 from rest_framework import serializers, viewsets
 from rest_framework.authentication import SessionAuthentication
@@ -11,6 +12,11 @@ from rest_framework.decorators import action, api_view, authentication_classes, 
 from rest_framework.response import Response
 
 from lemari.models import WardrobeItem
+from lemari.services import (
+    BarangTidakDapatDihapusError,
+    hapus_barang_lemari,
+    sinkronkan_ke_marketplace,
+)
 from lemari.views import (_status_barang, iklan_aktif, nilai_awal_iklan, simpan_iklan, urutkan_barang,
                           validasi_iklan)
 from main.permissions import IsPersonal
@@ -124,6 +130,20 @@ class WardrobeItemViewSet(viewsets.ModelViewSet):
 
     def perform_create(self, serializer):
         serializer.save(owner=self.request.user)  # pemilik diisi otomatis, bukan dari input
+
+    def perform_update(self, serializer):
+        new_photo = serializer.validated_data.get("photo")
+        with transaction.atomic():
+            item = serializer.save()
+            sinkronkan_ke_marketplace(item, photo_updated=bool(new_photo))
+
+    def destroy(self, request, *args, **kwargs):
+        item = self.get_object()
+        try:
+            hapus_barang_lemari(item)
+        except BarangTidakDapatDihapusError as exc:
+            return Response({"detail": str(exc)}, status=400)
+        return Response(status=204)
 
     # GET  /lemari/api/barang/<id>/jual/ -> isian awal form jual (sama dengan halaman /lemari/jual/?item=<id>)
     # POST /lemari/api/barang/<id>/jual/ -> tayangkan (atau ubah iklan) barang ini di Marketplace
