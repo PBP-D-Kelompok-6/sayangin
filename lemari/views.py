@@ -4,17 +4,18 @@ from django.db.models import Case, IntegerField, When
 from django.contrib import messages
 from django.shortcuts import get_object_or_404, redirect, render
 from .models import ListingPhoto, SaleListing, WardrobeItem
+from .services import (
+    BarangTidakDapatDihapusError,
+    hapus_barang_lemari,
+    simpan_foto_marketplace,
+    sinkronkan_ke_marketplace,
+)
 from django.contrib.auth.decorators import login_required
-from django.shortcuts import render
 from django.urls import reverse
-from django.utils.crypto import get_random_string
 from datetime import datetime
-from pathlib import Path
 
 from donasi.models import Penawaran
 from main.models import UserAddress, UserProfile
-from marketplace import views as marketplace_views
-from marketplace.forms import PHOTO_TYPES
 from marketplace.models import Product, ProductPhoto
 from sayangin.pilihan import KATEGORI, KONDISI, UKURAN
 
@@ -22,9 +23,7 @@ FOTO_KOSONG = "img/logo.svg"  # Product.image wajib terisi; dipakai kalau iklan 
 
 
 def _simpan_foto(file):
-    suffix = PHOTO_TYPES.get(Path(file.name).suffix.lower(), ".jpg")
-    photos = marketplace_views.PHOTOS
-    return photos.url(photos.save(f"{get_random_string(16)}{suffix}", file))
+    return simpan_foto_marketplace(file)
 
 
 def _tayangkan_di_marketplace(listing, uploaded, source_item):
@@ -233,12 +232,14 @@ def tambah_barang(request):
                 },
             )
         if item:
-            item.name, item.category, item.size = name, category, size
-            item.last_used, item.color = last_used, color
-            item.purchased_at, item.notes = purchased_at, notes
-            if photo:
-                item.photo = photo
-            item.save()
+            with transaction.atomic():
+                item.name, item.category, item.size = name, category, size
+                item.last_used, item.color = last_used, color
+                item.purchased_at, item.notes = purchased_at, notes
+                if photo:
+                    item.photo = photo
+                item.save()
+                sinkronkan_ke_marketplace(item, photo_updated=bool(photo))
         else:
             item = WardrobeItem.objects.create(owner=request.user, name=name, category=category, size=size, last_used=last_used, color=color, purchased_at=purchased_at, notes=notes, photo=photo)
         if edit_id:
@@ -288,7 +289,12 @@ def wardrobe_photo(request, item_id):
 @login_required(login_url="/login/")
 def hapus_item(request, item_id):
     if request.method == "POST":
-        get_object_or_404(WardrobeItem, pk=item_id, owner=request.user).delete()
+        item = get_object_or_404(WardrobeItem, pk=item_id, owner=request.user)
+        try:
+            hapus_barang_lemari(item)
+        except BarangTidakDapatDihapusError as exc:
+            messages.error(request, str(exc))
+            return redirect("lemari:detail_barang", item_id=item.pk)
     return redirect("lemari:index")
 
 

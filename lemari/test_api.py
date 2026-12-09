@@ -11,7 +11,7 @@ from rest_framework.test import APIClient, APITestCase
 from donasi.models import Penawaran
 from main.models import UserProfile
 from marketplace import views as marketplace_views
-from marketplace.models import Product
+from marketplace.models import CartItem, Order, OrderItem, Product, ProductPhoto
 
 from .models import SaleListing, WardrobeItem
 
@@ -254,3 +254,200 @@ class LemariJualApiTest(APITestCase):
         url = reverse("lemari:api_barang-jual", args=[other.pk])
         self.assertEqual(self.client.post(url, self.data(), format="json").status_code, 404)
         self.assertEqual(APIClient().get(self.url).status_code, 403)
+
+
+class LemariMarketplaceSyncApiTest(APITestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        storage = patch.object(
+            marketplace_views,
+            "PHOTOS",
+            FileSystemStorage(location=tmp.name, base_url="/marketplace/foto/"),
+        )
+        storage.start()
+        self.addCleanup(storage.stop)
+        media = override_settings(MEDIA_ROOT=tmp.name)
+        media.enable()
+        self.addCleanup(media.disable)
+
+        self.user = make_user("daffa")
+        self.buyer = make_user("ira")
+        self.client = APIClient(enforce_csrf_checks=True)
+        self.client.force_login(self.user)
+        self.item = WardrobeItem.objects.create(
+            owner=self.user,
+            name="Kemeja linen",
+            category="atasan",
+            size="M",
+            last_used="3–6 bulan lalu",
+            photo=SimpleUploadedFile("awal.jpg", b"initial-image", content_type="image/jpeg"),
+        )
+
+    def publish_item(self, **overrides):
+        data = {
+            "title": "Kemeja linen",
+            "category": "atasan",
+            "size": "M",
+            "condition": "terawat",
+            "condition_notes": "Kondisi baik",
+            "price": "120000",
+            "weight": "300",
+            "shipped_from": "Depok",
+        }
+        data.update(overrides)
+        response = self.client.post(
+            reverse("lemari:api_barang-jual", args=[self.item.pk]),
+            data,
+            format="json",
+        )
+        self.assertIn(response.status_code, (200, 201))
+        listing = SaleListing.objects.get(pk=response.json()["listing_id"])
+        product = Product.objects.get(pk=response.json()["product_id"])
+        return listing, product
+
+    def create_order(self, product, status="dibayar"):
+        order = Order.objects.create(
+            buyer=self.buyer,
+            seller=self.user,
+            recipient="Ira",
+            phone="08123456789",
+            address="Jl. Margonda",
+            city="Depok",
+            courier="reguler",
+            shipping_cost=15000,
+            payment_method="transfer",
+            status=status,
+        )
+        order_item = OrderItem.objects.create(
+            order=order,
+            product=product,
+            name=product.name,
+            price=product.price,
+            image=product.image,
+        )
+        product.is_sold = True
+        product.save(update_fields=["is_sold"])
+        return order, order_item
+
+    def test_patch_barang_tayang_sinkron_ke_marketplace(self):
+        listing, product = self.publish_item()
+        extra = ProductPhoto.objects.create(product=product, image="/marketplace/foto/extra.jpg")
+        old_image = product.image
+
+        new_photo = SimpleUploadedFile("baru.png", b"new-png-bytes", content_type="image/png")
+        response = self.client.patch(
+            reverse("lemari:api_barang-detail", args=[self.item.pk]),
+            {
+                "name": "Jaket linen oversize",
+                "category": "luaran",
+                "size": "L",
+                "photo": new_photo,
+            },
+            format="multipart",
+        )
+        self.assertEqual(response.status_code, 200)
+
+        product.refresh_from_db()
+        listing.refresh_from_db()
+        self.assertEqual(product.name, "Jaket linen oversize")
+        self.assertEqual(product.category, "luaran")
+        self.assertEqual(product.size, "L")
+        self.assertNotEqual(product.image, old_image)
+        self.assertTrue(product.image.startswith("/marketplace/foto/"))
+        self.assertTrue(product.image.endswith(".png"))
+        self.assertTrue(ProductPhoto.objects.filter(pk=extra.pk).exists())
+        self.assertEqual(listing.title, "Jaket linen oversize")
+        self.assertEqual(listing.category, "luaran")
+        self.assertEqual(listing.size, "L")
+
+    def test_patch_tanpa_foto_dan_ukuran_tidak_valid_pertahankan_nilai_marketplace(self):
+        listing, product = self.publish_item(size="M")
+        old_image = product.image
+
+        response = self.client.patch(
+            reverse("lemari:api_barang-detail", args=[self.item.pk]),
+            {"name": "Kemeja linen baru", "size": "Custom bebas"},
+            format="json",
+        )
+        self.assertEqual(response.status_code, 200)
+
+        product.refresh_from_db()
+        listing.refresh_from_db()
+        self.assertEqual(product.name, "Kemeja linen baru")
+        self.assertEqual(product.size, "M")
+        self.assertEqual(product.image, old_image)
+        self.assertEqual(listing.title, "Kemeja linen baru")
+        self.assertEqual(listing.size, "M")
+
+    def test_patch_barang_terjual_tidak_ubah_product_terjual(self):
+        listing, product = self.publish_item()
+        original_state = (product.name, product.category, product.size, product.image)
+        original_listing = (listing.title, listing.category, listing.size)
+        product.is_sold = True
+        product.save(update_fields=["is_sold"])
+
+        new_photo = SimpleUploadedFile("terjual.png", b"sold-png", content_type="image/png")
+        response = self.client.patch(
+            reverse("lemari:api_barang-detail", args=[self.item.pk]),
+            {
+                "name": "Nama diubah setelah terjual",
+                "category": "luaran",
+                "size": "XL",
+                "photo": new_photo,
+            },
+            format="multipart",
+        )
+        self.assertEqual(response.status_code, 200)
+
+        self.item.refresh_from_db()
+        product.refresh_from_db()
+        listing.refresh_from_db()
+        self.assertEqual(self.item.name, "Nama diubah setelah terjual")
+        self.assertEqual((product.name, product.category, product.size, product.image), original_state)
+        self.assertEqual((listing.title, listing.category, listing.size), original_listing)
+
+    def test_patch_atomic_jika_sinkronisasi_gagal(self):
+        self.publish_item()
+        with patch("lemari.api.sinkronkan_ke_marketplace", side_effect=RuntimeError("sync error")):
+            with self.assertRaises(RuntimeError):
+                self.client.patch(
+                    reverse("lemari:api_barang-detail", args=[self.item.pk]),
+                    {"name": "Harus rollback"},
+                    format="json",
+                )
+        self.item.refresh_from_db()
+        self.assertEqual(self.item.name, "Kemeja linen")
+
+    def test_delete_barang_tayang_hapus_product_dan_listing_di_marketplace(self):
+        listing, product = self.publish_item()
+        CartItem.objects.create(user=self.buyer, product=product)
+
+        response = self.client.delete(reverse("lemari:api_barang-detail", args=[self.item.pk]))
+        self.assertEqual(response.status_code, 204)
+        self.assertFalse(WardrobeItem.objects.filter(pk=self.item.pk).exists())
+        self.assertFalse(SaleListing.objects.filter(pk=listing.pk).exists())
+        self.assertFalse(Product.objects.filter(pk=product.pk).exists())
+        self.assertFalse(CartItem.objects.filter(product_id=product.pk).exists())
+
+    def test_delete_barang_dalam_pesanan_aktif_ditolak(self):
+        listing, product = self.publish_item()
+        self.create_order(product, status="dikemas")
+
+        response = self.client.delete(reverse("lemari:api_barang-detail", args=[self.item.pk]))
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("detail", response.json())
+        self.assertTrue(WardrobeItem.objects.filter(pk=self.item.pk).exists())
+        self.assertTrue(SaleListing.objects.filter(pk=listing.pk).exists())
+        self.assertTrue(Product.objects.filter(pk=product.pk).exists())
+
+    def test_delete_barang_pesanan_selesai_pertahankan_product_terjual(self):
+        _, product = self.publish_item()
+        _, order_item = self.create_order(product, status="selesai")
+
+        response = self.client.delete(reverse("lemari:api_barang-detail", args=[self.item.pk]))
+        self.assertEqual(response.status_code, 204)
+        self.assertFalse(WardrobeItem.objects.filter(pk=self.item.pk).exists())
+        self.assertTrue(Product.objects.filter(pk=product.pk, is_sold=True).exists())
+        order_item.refresh_from_db()
+        self.assertEqual(order_item.product_id, product.pk)

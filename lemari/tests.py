@@ -4,13 +4,13 @@ from unittest.mock import patch
 from django.contrib.auth.models import User
 from django.core.files.storage import FileSystemStorage
 from django.core.files.uploadedfile import SimpleUploadedFile
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from django.test.client import BOUNDARY, encode_multipart
 from django.urls import reverse
 
 from donasi.models import Kebutuhan, Penawaran
 from marketplace import views as marketplace_views
-from marketplace.models import Product
+from marketplace.models import Order, OrderItem, Product
 
 from .models import SaleListing, WardrobeItem
 
@@ -22,6 +22,9 @@ class LemariFlowTests(TestCase):
         storage = patch.object(marketplace_views, "PHOTOS", FileSystemStorage(location=tmp.name, base_url="/marketplace/foto/"))
         storage.start()
         self.addCleanup(storage.stop)
+        media = override_settings(MEDIA_ROOT=tmp.name)
+        media.enable()
+        self.addCleanup(media.disable)
         self.user = User.objects.create_user(username="alice", password="password123")
         self.other_user = User.objects.create_user(username="bob", password="password123")
         self.photo = SimpleUploadedFile("shirt.jpg", b"fake-image-content", content_type="image/jpeg")
@@ -152,3 +155,112 @@ class LemariFlowTests(TestCase):
         self.assertEqual(listing.owner, self.user)
         self.assertEqual(listing.source_item, item)
         self.assertRedirects(response, reverse("lemari:jual_sukses", args=[listing.pk]))
+
+    def test_edit_web_barang_tayang_sinkron_ke_marketplace(self):
+        item = WardrobeItem.objects.create(
+            owner=self.user,
+            name="Jaket hijau",
+            category="atasan",
+            size="M",
+            last_used="3–6 bulan lalu",
+            photo=self.photo,
+        )
+        self.login()
+        self.client.post(reverse("lemari:jual"), self.valid_listing_data(source_item=str(item.pk), judul="Jaket hijau"))
+        listing = SaleListing.objects.get(source_item=item)
+        product = listing.product
+        old_image = product.image
+
+        edit_data = self.valid_item_data(
+            edit_item=str(item.pk),
+            nama="Jaket hijau revisi",
+            kategori="luaran",
+            ukuran="L",
+            foto=SimpleUploadedFile("baru.png", b"new-photo", content_type="image/png"),
+        )
+        response = self.post_multipart(reverse("lemari:tambah_barang"), edit_data)
+        self.assertRedirects(response, reverse("lemari:detail_barang", args=[item.pk]))
+
+        product.refresh_from_db()
+        listing.refresh_from_db()
+        self.assertEqual(product.name, "Jaket hijau revisi")
+        self.assertEqual(product.category, "luaran")
+        self.assertEqual(product.size, "L")
+        self.assertNotEqual(product.image, old_image)
+        self.assertTrue(product.image.endswith(".png"))
+        self.assertEqual(listing.title, "Jaket hijau revisi")
+        self.assertEqual(listing.category, "luaran")
+        self.assertEqual(listing.size, "L")
+
+    def test_edit_web_barang_terjual_tidak_ubah_product_terjual(self):
+        item = WardrobeItem.objects.create(
+            owner=self.user,
+            name="Jaket hijau",
+            category="atasan",
+            size="M",
+            last_used="3–6 bulan lalu",
+        )
+        self.login()
+        self.client.post(reverse("lemari:jual"), self.valid_listing_data(source_item=str(item.pk), judul="Jaket hijau"))
+        product = SaleListing.objects.get(source_item=item).product
+        original_state = (product.name, product.category, product.size, product.image)
+        product.is_sold = True
+        product.save(update_fields=["is_sold"])
+
+        edit_data = self.valid_item_data(
+            edit_item=str(item.pk),
+            nama="Jaket diubah setelah laku",
+            kategori="luaran",
+            ukuran="XL",
+            foto=SimpleUploadedFile("baru.png", b"new-photo", content_type="image/png"),
+        )
+        response = self.post_multipart(reverse("lemari:tambah_barang"), edit_data)
+        self.assertRedirects(response, reverse("lemari:detail_barang", args=[item.pk]))
+
+        product.refresh_from_db()
+        self.assertEqual((product.name, product.category, product.size, product.image), original_state)
+
+    def test_hapus_web_barang_tayang_bersihkan_marketplace_dan_lindungi_pesanan_aktif(self):
+        self.login()
+
+        item_tayang = WardrobeItem.objects.create(owner=self.user, name="Kemeja tayang", category="atasan", size="M", last_used="Lupa")
+        self.client.post(reverse("lemari:jual"), self.valid_listing_data(source_item=str(item_tayang.pk), judul="Kemeja tayang"))
+        listing_tayang = SaleListing.objects.get(source_item=item_tayang)
+        product_tayang = listing_tayang.product
+
+        response = self.client.post(reverse("lemari:hapus_item", args=[item_tayang.pk]))
+        self.assertRedirects(response, reverse("lemari:index"))
+        self.assertFalse(WardrobeItem.objects.filter(pk=item_tayang.pk).exists())
+        self.assertFalse(SaleListing.objects.filter(pk=listing_tayang.pk).exists())
+        self.assertFalse(Product.objects.filter(pk=product_tayang.pk).exists())
+
+        item_dipesan = WardrobeItem.objects.create(owner=self.user, name="Kemeja dipesan", category="atasan", size="M", last_used="Lupa")
+        self.client.post(reverse("lemari:jual"), self.valid_listing_data(source_item=str(item_dipesan.pk), judul="Kemeja dipesan"))
+        product_dipesan = SaleListing.objects.get(source_item=item_dipesan).product
+        order = Order.objects.create(
+            buyer=self.other_user,
+            seller=self.user,
+            recipient="Bob",
+            phone="08123456789",
+            address="Jl. Margonda",
+            city="Depok",
+            courier="reguler",
+            shipping_cost=15000,
+            payment_method="transfer",
+            status="dibayar",
+        )
+        OrderItem.objects.create(
+            order=order,
+            product=product_dipesan,
+            name=product_dipesan.name,
+            price=product_dipesan.price,
+            image=product_dipesan.image,
+        )
+        product_dipesan.is_sold = True
+        product_dipesan.save(update_fields=["is_sold"])
+
+        response = self.client.post(reverse("lemari:hapus_item", args=[item_dipesan.pk]), follow=True)
+        self.assertRedirects(response, reverse("lemari:detail_barang", args=[item_dipesan.pk]))
+        self.assertContains(response, "pesanan aktif")
+        self.assertTrue(WardrobeItem.objects.filter(pk=item_dipesan.pk).exists())
+        self.assertTrue(Product.objects.filter(pk=product_dipesan.pk).exists())
